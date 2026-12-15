@@ -23,6 +23,10 @@
       <groupId>io.tarsdb</groupId>
       <artifactId>tars-env</artifactId>
     </dependency>
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-log</artifactId>
+    </dependency>
     <!-- Determinism rules (design 5.4), shared from tars-common's test jar. -->
     <dependency>
       <groupId>io.tarsdb</groupId>

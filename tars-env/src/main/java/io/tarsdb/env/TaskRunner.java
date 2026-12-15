@@ -3,13 +3,15 @@ package io.tarsdb.env;
 import java.util.function.Consumer;
 
 /**
- * Runs heavy work off the event loop: building SSTables for a flush or compaction, preparing snapshot files
- * (design 5.7).
+ * Runs slow work off the event loop: flushing the log (design 7.6), building SSTables for a flush or
+ * compaction, preparing snapshot files (design 5.7).
  *
  * <p>Rules for a task, which keep the core free of data races:
  *
  * <ul>
- *   <li>it reads only immutable inputs (frozen memtables, existing SSTables) and writes only new files;
+ *   <li>it reads only immutable inputs (frozen memtables, existing SSTables, byte arrays handed to it) and
+ *       writes only files that nothing else touches while it runs: new files, or the log segment that the
+ *       log's single flush task owns (design 7.6);
  *   <li>it never touches the event loop's state;
  *   <li>it returns a result, which the event loop installs when {@code onComplete} runs.
  * </ul>

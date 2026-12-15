@@ -1,0 +1,243 @@
+package io.tarsdb.sim;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.tarsdb.common.Bytes;
+import io.tarsdb.common.CorruptionException;
+import io.tarsdb.common.PlantedBug;
+import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.env.Storage;
+import io.tarsdb.log.DurableLog;
+import io.tarsdb.log.LogFormat;
+import io.tarsdb.log.LogOptions;
+import io.tarsdb.log.LogRecord;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+/** The durable log on the simulated disk: group commit, segments, recovery (design 7). */
+class DurableLogTest {
+
+    private static final LogOptions OPTIONS = new LogOptions("log", ".wal", 120, 1 << 16);
+
+    /** One simulated process: a kernel and a task runner on a shared disk. */
+    private static final class Process {
+        final SimKernel kernel;
+        final SimTaskRunner tasks;
+        final List<Long> durableTickets = new ArrayList<>();
+        final List<Exception> failures = new ArrayList<>();
+        final List<Bytes> replayed = new ArrayList<>();
+        DurableLog log;
+
+        Process(long seed, Trace trace) {
+            kernel = new SimKernel(0, trace);
+            tasks = new SimTaskRunner(kernel, new SplitMix64(seed), 1_000, 500_000);
+        }
+
+        DurableLog open(SimDisk disk, PlantedBugs bugs) throws IOException {
+            log = DurableLog.open(disk, tasks, OPTIONS, bugs, record -> replayed.add(record.payload()));
+            log.setListener(new DurableLog.Listener() {
+                @Override
+                public void onDurable(long ticket) {
+                    durableTickets.add(ticket);
+                }
+
+                @Override
+                public void onFailure(Exception error) {
+                    failures.add(error);
+                }
+            });
+            return log;
+        }
+    }
+
+    private static Bytes payload(int i) {
+        return Bytes.ofUtf8("record-" + i);
+    }
+
+    private static List<Bytes> payloads(int count) {
+        List<Bytes> all = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            all.add(payload(i));
+        }
+        return all;
+    }
+
+    @Test
+    void recordsAppendedDuringAFlushShareTheNextOne() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process process = new Process(1, trace);
+        DurableLog log = process.open(disk, PlantedBugs.none());
+        for (int i = 0; i < 5; i++) {
+            log.append(new LogRecord(1, payload(i))); // all in one event
+        }
+        process.kernel.runUntilIdle();
+        // The first append starts a flush at once; the other four wait for it and then go in one flush.
+        assertEquals(List.of(1L, 5L), process.durableTickets);
+        assertTrue(disk.isFullyDurable());
+    }
+
+    @Test
+    void segmentsRollAndReplayInOrder() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(1, trace);
+        DurableLog log = first.open(disk, PlantedBugs.none());
+        for (int i = 0; i < 40; i++) {
+            int index = i;
+            first.kernel.schedule(i * 10_000L, "append", () -> log.append(new LogRecord(1, payload(index))));
+        }
+        first.kernel.runUntilIdle();
+        assertTrue(disk.list("log").size() > 5, "segments should roll: " + disk.list("log"));
+        disk.crash(); // everything was flushed, so nothing is lost
+
+        Process second = new Process(2, trace);
+        DurableLog reopened = second.open(disk, PlantedBugs.none());
+        assertEquals(payloads(40), second.replayed);
+        assertEquals(List.of(), reopened.recovery().repairs());
+    }
+
+    /**
+     * The central safety property of the log, checked exhaustively: crash before every single disk operation
+     * of a workload, under many crash outcomes, and the records that come back are always a prefix of the
+     * records appended, never missing one that was reported durable.
+     */
+    @Test
+    void crashAtEveryDiskOperationRecoversAPrefixWithEveryDurableRecord() throws IOException {
+        int records = 30;
+        int checked = 0;
+        for (long seed = 1; seed <= 20; seed++) {
+            for (int crashAt = 1; ; crashAt++) {
+                Trace trace = new Trace();
+                SimDisk disk = new SimDisk(new SplitMix64(seed), new SimDisk.Faults(0.5, 0), trace);
+                Process before = new Process(seed, trace);
+                DurableLog log = before.open(disk, PlantedBugs.none());
+                for (int i = 0; i < records; i++) {
+                    int index = i;
+                    before.kernel.schedule(i * 50_000L, "append", () -> log.append(new LogRecord(1, payload(index))));
+                }
+                disk.crashBeforeOperation(crashAt);
+                boolean crashed = false;
+                try {
+                    before.kernel.runUntilIdle();
+                } catch (SimulatedCrash crash) {
+                    crashed = true;
+                }
+                long durable = before.durableTickets.isEmpty() ? 0 : before.durableTickets.getLast();
+                disk.crash();
+
+                Process after = new Process(seed + 1000, trace);
+                after.open(disk, PlantedBugs.none());
+                List<Bytes> back = after.replayed;
+                assertTrue(back.size() >= durable, "seed " + seed + ", crash " + crashAt + ": lost durable records");
+                assertEquals(payloads(back.size()), back, "seed " + seed + ", crash " + crashAt + ": not a prefix");
+                checked++;
+                if (!crashed) {
+                    break; // the workload finished before operation crashAt: every point has been tried
+                }
+            }
+        }
+        assertTrue(checked > 500, "too few crash points: " + checked);
+    }
+
+    @Test
+    void aFailedFlushStopsTheLogForGood() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), new SimDisk.Faults(0, 1.0), trace);
+        Process process = new Process(1, trace);
+        DurableLog log = process.open(disk, PlantedBugs.none());
+        log.append(new LogRecord(1, payload(0)));
+        process.kernel.runUntilIdle();
+        assertEquals(1, process.failures.size());
+        assertEquals(List.of(), process.durableTickets, "a failed flush must never be reported durable");
+        assertTrue(log.isFailed());
+        assertThrows(IllegalStateException.class, () -> log.append(new LogRecord(1, payload(1))));
+    }
+
+    @Test
+    void plantedBugB15ReportsAFailedFlushAsDurable() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), new SimDisk.Faults(0, 1.0), trace);
+        Process process = new Process(1, trace);
+        DurableLog log = process.open(disk, PlantedBugs.of(PlantedBug.B15));
+        log.append(new LogRecord(1, payload(0)));
+        process.kernel.runUntilIdle();
+        assertEquals(List.of(1L), process.durableTickets); // the lie the simulator must catch
+    }
+
+    /** Writes 40 flushed records across several segments, then crashes. */
+    private static SimDisk diskWithSegments(Trace trace) throws IOException {
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process process = new Process(1, trace);
+        DurableLog log = process.open(disk, PlantedBugs.none());
+        for (int i = 0; i < 40; i++) {
+            int index = i;
+            process.kernel.schedule(i * 10_000L, "append", () -> log.append(new LogRecord(1, payload(index))));
+        }
+        process.kernel.runUntilIdle();
+        disk.crash();
+        return disk;
+    }
+
+    @Test
+    void damageInAnOlderSegmentRefusesToStart() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = diskWithSegments(trace);
+        disk.flipBit("log/000002.wal", LogFormat.HEADER_BYTES + 14, 3); // inside the first record's payload
+        Process process = new Process(2, trace);
+        assertThrows(CorruptionException.class, () -> process.open(disk, PlantedBugs.none()));
+    }
+
+    @Test
+    void plantedBugB13SilentlyDropsRecordsAfterDamage() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = diskWithSegments(trace);
+        disk.flipBit("log/000002.wal", LogFormat.HEADER_BYTES + 14, 3);
+        Process process = new Process(2, trace);
+        process.open(disk, PlantedBugs.of(PlantedBug.B13));
+        assertTrue(process.replayed.size() < 40, "B13 must lose records");
+        assertEquals(payloads(process.replayed.size()), process.replayed);
+        assertFalse(disk.exists("log/000003.wal"), "later segments are deleted");
+    }
+
+    @Test
+    void aMissingMiddleSegmentRefusesToStart() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = diskWithSegments(trace);
+        disk.delete("log/000002.wal");
+        disk.syncDirectory("log");
+        Process process = new Process(2, trace);
+        assertThrows(CorruptionException.class, () -> process.open(disk, PlantedBugs.none()));
+    }
+
+    @Test
+    void aHalfCreatedLastSegmentIsDeletedAndRecreated() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = diskWithSegments(trace);
+        List<String> names = disk.list("log");
+        long next = names.size() + 1;
+        String path = "log/" + String.valueOf(1_000_000 + next).substring(1) + ".wal";
+        Storage.WritableFile half = disk.create(path);
+        half.write(new byte[] {'T', 'A', 'R'}); // a crash cut the header short
+        half.sync(false);
+        disk.syncDirectory("log");
+
+        Process process = new Process(2, trace);
+        DurableLog log = process.open(disk, PlantedBugs.none());
+        assertEquals(payloads(40), process.replayed);
+        assertEquals(1, log.recovery().repairs().size());
+        assertFalse(disk.exists(path));
+
+        log.append(new LogRecord(1, payload(40)));
+        process.kernel.runUntilIdle();
+        disk.crash();
+        Process again = new Process(3, trace);
+        again.open(disk, PlantedBugs.none());
+        assertEquals(payloads(41), again.replayed);
+    }
+}

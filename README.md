@@ -5,8 +5,8 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 0 of 10** (foundations). Nothing here stores data yet. Next: a durable log and an
-> in-memory table, tested against thousands of simulated crashes.
+> Status: **milestone 1 of 10** (durable log and memtable). A single-node store that survives 10,000
+> simulated crashes against a reference model. Next: SSTables.
 
 ## Build
 
@@ -16,12 +16,24 @@ Needs JDK 25 and Maven 3.9 or later.
 export JAVA_HOME=$(/usr/libexec/java_home -v 25)   # macOS; on Linux point JAVA_HOME at your JDK 25
 mvn verify                                          # compile (warnings are errors), format check, all tests
 mvn spotless:apply                                  # fix formatting
+mvn -pl tars-sim test -Dtest=EngineSimulationTest   # just the crash simulation
 ```
+
+## Crash testing
+
+[`EngineSimulation`](tars-sim/src/main/java/io/tarsdb/sim/EngineSimulation.java) runs the storage engine on a
+simulated disk that keeps only what a real disk guarantees: synced bytes survive a crash, unsynced bytes
+survive only as a random prefix (a torn write, sometimes zero-filled), and a new file's name survives only if
+its directory was synced. Each seed applies random writes and reads, crashes at a random disk operation or
+time, reopens the engine, and checks the rule: every acknowledged write is present, and the contents equal a
+reference map after some prefix of the issued writes. Some runs also fail an fsync, or flip a bit in a flushed
+log segment, which the engine must refuse to start on. A test runs seeds until 10,000 crashes have passed,
+replays seeds to check the run is deterministic, and switches on planted bugs to check they are caught.
 
 ## Determinism rules
 
 The simulator can only replay a failure exactly if the core code makes the same choices every run. So the
-core modules (`tars-common`, `tars-env`, `tars-storage`, `tars-raft`, `tars-node`, `tars-client`) get time,
+core modules (`tars-common`, `tars-env`, `tars-log`, `tars-storage`, `tars-raft`, `tars-node`, `tars-client`) get time,
 randomness, disk, network and background work only through the `Env` interface, which the simulator
 controls. The build enforces this with [ArchUnit](https://www.archunit.org/) tests: core code that uses any of the
 following fails `mvn verify`.
@@ -47,8 +59,9 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 |---|---|---|
 | `tars-common` | Bytes, CRC32C, varints, byte reader/writer; the determinism rules | 0 |
 | `tars-env` | The `Env` interface: clock, timers, randomness, storage, network, background tasks | 0 |
+| `tars-log` | Durable append-only log: checksummed records, segments, group commit, torn-tail recovery | 1 |
 | `tars-storage` | LSM storage engine | 1–3 |
-| `tars-raft` | Raft core and Raft log store | 4–7 |
+| `tars-raft` | Raft core and Raft log store (on `tars-log`) | 4–7 |
 | `tars-node` | State machine, sessions, event loop, message codec | 5 |
 | `tars-client` | Client library | 5 |
 | `tars-env-real` | Real files, TCP, clock, threads | 8 |

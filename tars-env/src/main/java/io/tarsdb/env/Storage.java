@@ -25,7 +25,9 @@ import java.util.List;
  * file, sync it, sync its directory, record it in the manifest and sync that, and only then delete old files.
  *
  * <p><b>Paths</b> are relative to the node's data directory and use {@code /} as the separator, for example
- * {@code "engine/000012.sst"}. They never start with {@code /} and never contain {@code ..}.
+ * {@code "engine/000012.sst"}. They never start with {@code /} and never contain {@code ..}. The data
+ * directory itself is the empty path {@code ""}, so {@code syncDirectory("")} makes a new top-level
+ * directory such as {@code engine} durable.
  *
  * <p><b>Errors.</b> Every operation may throw {@link IOException}. A failed sync is fatal: the node must
  * stop, not retry, because Linux may already have discarded the unwritten data and a second sync could

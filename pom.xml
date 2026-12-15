@@ -3,7 +3,7 @@
   TarsDB parent build file.
 
   The module list and the allowed dependencies between modules follow section 5.3 of
-  docs/design.pdf. A core module cannot use real I/O because it does not depend on
+  the design, plus tars-log (ADR 0020). A core module cannot use real I/O because it does not depend on
   tars-env-real: the compiler enforces the layering, and the architecture tests
   (section 5.4) enforce the determinism rules on top of that.
 -->
@@ -24,6 +24,7 @@
   <modules>
     <module>tars-common</module>
     <module>tars-env</module>
+    <module>tars-log</module>
     <module>tars-storage</module>
     <module>tars-raft</module>
     <module>tars-node</module>
@@ -71,6 +72,11 @@
       <dependency>
         <groupId>io.tarsdb</groupId>
         <artifactId>tars-env</artifactId>
+        <version>${project.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>io.tarsdb</groupId>
+        <artifactId>tars-log</artifactId>
         <version>${project.version}</version>
       </dependency>
       <dependency>

@@ -27,5 +27,17 @@
       <groupId>io.tarsdb</groupId>
       <artifactId>tars-check</artifactId>
     </dependency>
+    <!-- The simulator must be deterministic too, so it runs the same rules as the core (design 5.4). -->
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-common</artifactId>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.tngtech.archunit</groupId>
+      <artifactId>archunit-junit5</artifactId>
+      <scope>test</scope>
+    </dependency>
   </dependencies>
 </project>
