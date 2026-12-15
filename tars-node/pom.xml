@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <parent>
+    <groupId>io.tarsdb</groupId>
+    <artifactId>tarsdb-parent</artifactId>
+    <version>0.1.0-SNAPSHOT</version>
+  </parent>
+
+  <artifactId>tars-node</artifactId>
+  <name>tars-node</name>
+  <description>State machine, sessions, node event loop, message codec (design 5.5, 9).</description>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-storage</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-raft</artifactId>
+    </dependency>
+    <!-- Determinism rules (design 5.4), shared from tars-common's test jar. -->
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-common</artifactId>
+      <type>test-jar</type>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.tngtech.archunit</groupId>
+      <artifactId>archunit-junit5</artifactId>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>

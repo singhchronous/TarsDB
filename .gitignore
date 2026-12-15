@@ -1,0 +1,18 @@
+# Build output
+target/
+
+# jqwik's failure database, if a test is run from an IDE outside Maven
+.jqwik-database
+
+# IDEs and OS
+.idea/
+*.iml
+.vscode/
+.classpath
+.project
+.settings/
+.DS_Store
+
+# The original PDFs from planning, kept at the folder root. Copies live in docs/.
+/TarsDB — Project Design Document.pdf
+/tarsdb-chatgpt-briefing.md.pdf

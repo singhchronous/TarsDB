@@ -1,0 +1,30 @@
+# Continuous integration (design section 14.4). Runs on every push and pull request.
+#
+# Milestone 0 covers steps 1 to 3 of the design's list:
+#   1. compile with all warnings treated as errors   (maven-compiler-plugin, -Werror)
+#   2. code formatting and static checks              (spotless:check, enforcer)
+#   3. unit, property-based and architecture tests    (surefire: JUnit 5, jqwik, ArchUnit)
+# The engine simulator (500 seeds), cluster simulator (2,000 seeds + determinism check) and the
+# planted-bug suite are added by the milestones that build them.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Build, check formatting, run all tests
+        run: mvn -B -ntp verify
