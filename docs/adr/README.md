@@ -1,0 +1,99 @@
+# Architecture decision records
+
+Each record is one decision: the problem, what was chosen, what was rejected and why, and what follows. The
+design document is the plan; these records are the amendments to it. Together they are the complete design.
+
+**Kind** says how a record relates to the design:
+
+- **Records**: the design already made this choice; the record keeps its reasoning next to the code.
+- **Fills a gap**: the design is silent or leaves details open; the record settles them.
+- **Changes**: the record departs from what the design says, and explains why.
+
+Start a new record from [0000-template.md](0000-template.md), take the next number, and add a line to both
+tables below.
+
+## By design section
+
+Read this beside the design document: when you reach a section, it lists the records that settle or change
+it. A record marked **Changes** means the design's text there is no longer what the code does.
+
+| Design section | ADRs | What they add or change |
+| --- | --- | --- |
+| 2.4 Why Java | [0001](0001-java-25.md) | Java 25, no preview features |
+| 3.2 Non-goals | [0015](0015-fixed-membership.md) | Membership fixed by configuration |
+| 4.1 How a write reaches the disk | [0025](0025-simulated-disk-crash-model.md) | Exactly what the simulated disk keeps and loses in a crash |
+| 4.4 The LSM tree | [0005](0005-lsm-tree.md) | Why an LSM tree |
+| 4.8 Raft in brief | [0004](0004-raft.md) | Raft with PreVote, CheckQuorum, ReadIndex |
+| 5.1–5.5 Layers, Env, event loop | [0002](0002-single-threaded-core-behind-env.md) | Single-threaded core behind Env |
+| 5.2 The environment interface | [0024](0024-group-commit-as-a-task.md) | Log flushing runs as one TaskRunner task |
+| 5.3 Modules | [0016](0016-package-and-group-io-tarsdb.md), [0020](0020-tars-log-module.md) | Package root `io.tarsdb`; **Changes**: new module `tars-log` between env and storage/raft |
+| 5.4 The determinism rules | [0018](0018-strict-determinism-rules.md) | **Changes**: stricter bans than the design's wording |
+| 5.6 The Raft core | [0003](0003-raft-core-pure-step-function.md) | Pure step function returning a Ready batch |
+| 5.7 Threads in the real runtime | [0024](0024-group-commit-as-a-task.md) | No log writer thread; one in-flight flush task |
+| 6.1 Interface | [0029](0029-point-in-time-scans.md) | Scans see the engine as of the moment they begin |
+| 6.2 Keys inside the engine | [0030](0030-sstable-byte-layout.md) | On disk: user key, then 8 bytes of sequence << 8 \| type |
+| 6.4 The engine's own WAL | [0007](0007-raft-log-is-the-wal.md), [0020](0020-tars-log-module.md), [0026](0026-engine-log-numbering-and-dropping.md) | Off under Raft; built on `tars-log`; segments keep their own numbers and are dropped once flushed |
+| 6.5 SSTable file format | [0017](0017-little-endian-fixed-integers.md), [0027](0027-xxh64-for-bloom-filters.md), [0030](0030-sstable-byte-layout.md) | Little-endian; XXH64 for the filter; exact footer, index, filter and properties layout |
+| 6.7 Levels and compaction | [0006](0006-leveled-compaction.md), [0029](0029-point-in-time-scans.md) | Leveled compaction; scans merge every source |
+| 6.8 The manifest | [0026](0026-engine-log-numbering-and-dropping.md), [0028](0028-manifest-format-and-life-cycle.md) | Log number semantics; manifest byte format, rewritten at every open |
+| 6.9 The ordering rule | [0028](0028-manifest-format-and-life-cycle.md) | One background job at a time owns the manifest |
+| 6.10 Recovery | [0026](0026-engine-log-numbering-and-dropping.md), [0028](0028-manifest-format-and-life-cycle.md) | Obsolete segments deleted unread; a fresh manifest at every open |
+| 6.12 Files on disk | [0022](0022-segment-header-and-names.md), [0026](0026-engine-log-numbering-and-dropping.md), [0028](0028-manifest-format-and-life-cycle.md) | `.wal` numbers are separate from `.sst` numbers; `CURRENT` holds a name and a newline |
+| 7 The Raft log and durability | [0020](0020-tars-log-module.md) | The log is a shared module used by both engine and Raft |
+| 7.1–7.2 What survives, record format | [0008](0008-term-and-vote-in-log-stream.md) | Term and vote as records in the log stream |
+| 7.2 Record format | [0017](0017-little-endian-fixed-integers.md), [0021](0021-length-check-in-record-frame.md), [0022](0022-segment-header-and-names.md) | **Changes**: frame gains a 4-byte length CRC; a 24-byte segment header seeds the checksum chain |
+| 7.3 Segments | [0022](0022-segment-header-and-names.md), [0023](0023-replay-rules-beyond-the-table.md) | Header and names; a half-created last segment is deleted |
+| 7.4 Overwriting a conflicting suffix | [0009](0009-suffix-overwrite-by-append.md) | Overwrite by appending |
+| 7.6 Group commit | [0024](0024-group-commit-as-a-task.md) | One flush task in flight; appends during it share the next |
+| 7.7 When fsync fails | [0025](0025-simulated-disk-crash-model.md) | A failed sync drops the file's unwritten data in simulation |
+| 7.8 Reading the log at startup | [0021](0021-length-check-in-record-frame.md), [0023](0023-replay-rules-beyond-the-table.md) | **Changes**: stricter torn-versus-corrupt rules than the design's table |
+| 8 Raft | [0004](0004-raft.md) | Raft and its extensions |
+| 9.2 Sessions | [0010](0010-sessions-inside-engine.md) | Sessions stored inside the engine |
+| 9.3–9.4 Reads | [0011](0011-readindex-default.md) | ReadIndex by default |
+| 10 Snapshots | [0012](0012-snapshots-hard-linked-sstables.md) | Hard-linked SSTable sets |
+| 11.1 Wire protocol | [0013](0013-hand-written-binary-protocol.md), [0017](0017-little-endian-fixed-integers.md) | Hand-written frames, little-endian |
+| 12.4 Simulated disk | [0025](0025-simulated-disk-crash-model.md) | The crash model in detail |
+| 12.8 Engine simulator | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | SSTables damaged too; a failure needs an injected fault |
+| 13.2 Linearizability checker | [0014](0014-own-linearizability-checker.md) | Our own checker, cross-checked with Porcupine |
+| 13.5 Planted bugs | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | **Changes**: B11 and B12 planted in milestone 2, not 3 |
+| 14.1 Layers of testing | [0019](0019-build-tooling-versions.md) | JUnit, jqwik, ArchUnit versions |
+| 17.1 Milestones | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | **Changes**: B11 and B12 detection moved earlier |
+| 17.4 Repository layout | [0016](0016-package-and-group-io-tarsdb.md) | Group and package `io.tarsdb` |
+| 17.5 Coding conventions | [0019](0019-build-tooling-versions.md) | Formatter and enforcer settings |
+| 18.1 Decisions made | [0001](0001-java-25.md)–[0015](0015-fixed-membership.md) | One record per decision in the design's table |
+
+## By number
+
+| ADR | Decision | Design section | Kind |
+| --- | --- | --- | --- |
+| [0001](0001-java-25.md) | Java 25 as the language | 2.4, 18.1 | Records |
+| [0002](0002-single-threaded-core-behind-env.md) | Single-threaded core behind an Env interface | 5.1–5.5, 18.1 | Records |
+| [0003](0003-raft-core-pure-step-function.md) | Raft core as a pure step function returning a Ready batch | 5.6, 18.1 | Records |
+| [0004](0004-raft.md) | Raft, with PreVote, CheckQuorum and ReadIndex | 4.8, 8, 18.1 | Records |
+| [0005](0005-lsm-tree.md) | An LSM tree as the storage engine | 4.4, 6, 18.1 | Records |
+| [0006](0006-leveled-compaction.md) | Leveled compaction | 6.7, 18.1 | Records |
+| [0007](0007-raft-log-is-the-wal.md) | The Raft log is the write-ahead log under Raft | 6.4, 18.1 | Records |
+| [0008](0008-term-and-vote-in-log-stream.md) | Term and vote stored as records in the Raft log | 7.1–7.2, 18.1 | Records |
+| [0009](0009-suffix-overwrite-by-append.md) | Conflicting suffixes overwritten by appending | 7.4, 18.1 | Records |
+| [0010](0010-sessions-inside-engine.md) | Client sessions stored inside the engine | 9.2, 18.1 | Records |
+| [0011](0011-readindex-default.md) | ReadIndex as the default read path | 9.3–9.4, 18.1 | Records |
+| [0012](0012-snapshots-hard-linked-sstables.md) | Snapshots as hard-linked SSTable sets | 10, 18.1 | Records |
+| [0013](0013-hand-written-binary-protocol.md) | Hand-written binary wire protocol | 11.1, 18.1 | Records |
+| [0014](0014-own-linearizability-checker.md) | Our own linearizability checker | 13.2, 18.1 | Records |
+| [0015](0015-fixed-membership.md) | Fixed cluster membership in version 1 | 3.2, 18.1 | Records |
+| [0016](0016-package-and-group-io-tarsdb.md) | Package root and Maven group `io.tarsdb` | 5.3, 17.4 | Fills a gap |
+| [0017](0017-little-endian-fixed-integers.md) | Fixed-width integers are little-endian | 6.5, 7.2, 11.1 | Fills a gap |
+| [0018](0018-strict-determinism-rules.md) | Determinism rules stricter than the design's wording | 5.4 | Changes |
+| [0019](0019-build-tooling-versions.md) | Test and build tooling versions | 14.1, 17.5 | Fills a gap |
+| [0020](0020-tars-log-module.md) | A separate `tars-log` module, shared by engine and Raft | 5.3, 6.4, 7 | Changes |
+| [0021](0021-length-check-in-record-frame.md) | A checksum on the record length | 7.2, 7.8 | Changes |
+| [0022](0022-segment-header-and-names.md) | Log segment header and file names | 6.12, 7.2, 7.3 | Fills a gap |
+| [0023](0023-replay-rules-beyond-the-table.md) | Replay rules stricter than the design's table | 7.3, 7.8 | Changes |
+| [0024](0024-group-commit-as-a-task.md) | Group commit through one in-flight background task | 5.2, 5.7, 7.6 | Fills a gap |
+| [0025](0025-simulated-disk-crash-model.md) | The simulated disk's crash model | 4.1, 7.7, 12.4 | Fills a gap |
+| [0026](0026-engine-log-numbering-and-dropping.md) | Engine log segments keep their own numbers; flushed ones are dropped | 6.4, 6.8, 6.10, 6.12 | Fills a gap |
+| [0027](0027-xxh64-for-bloom-filters.md) | XXH64 is the bloom filter hash | 6.5 | Fills a gap |
+| [0028](0028-manifest-format-and-life-cycle.md) | Manifest format, rewritten at every open; one background job | 6.8–6.10, 6.12 | Fills a gap |
+| [0029](0029-point-in-time-scans.md) | Scans see the engine as of the moment they begin | 6.1, 6.7 | Fills a gap |
+| [0030](0030-sstable-byte-layout.md) | SSTable byte layout details | 6.2, 6.5 | Fills a gap |
+| [0031](0031-planted-flush-bugs-and-sstable-faults.md) | B11 and B12 planted in milestone 2; SSTables damaged in simulation | 12.8, 13.5, 17.1 | Changes |

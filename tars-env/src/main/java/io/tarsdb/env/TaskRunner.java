@@ -11,7 +11,7 @@ import java.util.function.Consumer;
  * <ul>
  *   <li>it reads only immutable inputs (frozen memtables, existing SSTables, byte arrays handed to it) and
  *       writes only files that nothing else touches while it runs: new files, or the log segment that the
- *       log's single flush task owns (design 7.6);
+ *       log's single flush task owns (design 7.6, ADR 0024);
  *   <li>it never touches the event loop's state;
  *   <li>it returns a result, which the event loop installs when {@code onComplete} runs.
  * </ul>

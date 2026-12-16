@@ -3,7 +3,7 @@
   TarsDB parent build file.
 
   The module list and the allowed dependencies between modules follow section 5.3 of
-  the design, plus tars-log (ADR 0020). A core module cannot use real I/O because it does not depend on
+  the design, plus tars-log (ADR 0020); group and package root io.tarsdb (ADR 0016). A core module cannot use real I/O because it does not depend on
   tars-env-real: the compiler enforces the layering, and the architecture tests
   (section 5.4) enforce the determinism rules on top of that.
 -->
@@ -37,7 +37,7 @@
   </modules>
 
   <properties>
-    <!-- Java 25, no preview features (design section 17.5). -->
+    <!-- Java 25, no preview features (design section 17.5, ADR 0001). Tool versions: ADR 0019. -->
     <maven.compiler.release>25</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>

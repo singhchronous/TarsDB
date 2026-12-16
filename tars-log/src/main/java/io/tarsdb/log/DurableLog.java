@@ -22,13 +22,18 @@ import java.util.function.Consumer;
  * number that grows by one per append. The record is durable once the {@link Listener} reports a durable
  * ticket at least that large. Until then a crash may lose it, and nobody may be told it is saved.
  *
- * <p><b>Group commit</b> (design 7.6). Flushing takes milliseconds, so it happens off the event loop, in a
+ * <p><b>Group commit</b> (design 7.6, ADR 0024). Flushing takes milliseconds, so it happens off the event loop, in a
  * {@link TaskRunner} task, and only one flush is in flight at a time. Records appended while a flush runs
  * wait in memory and all share the next one. Under load, one fsync covers many records.
  *
  * <p><b>Threads.</b> Every public method runs on the event loop. The only code that touches the files is
  * the flush task, and only one runs at a time, so the two never share mutable state: the task gets an
  * immutable list of byte arrays to write.
+ *
+ * <p><b>Dropping old segments.</b> Once the records of old segments are safe elsewhere (the engine has
+ * flushed them to an SSTable), the owner calls {@link #startNewSegment} to draw a line, and later {@link
+ * #dropSegmentsBefore} to delete everything before it. Segments are only ever deleted from the front, oldest
+ * first, so what remains is always a gap-free run (design 6.10, ADR 0026).
  *
  * <p><b>Failure</b> (design 7.7). If a flush fails the log stops for good: no retry, because Linux may have
  * discarded the unwritten data and a second fsync could falsely succeed. The owner is told through {@link
@@ -75,8 +80,9 @@ public final class DurableLog {
     private final SegmentWriter writer;
 
     // Event-loop state: where the next record goes and what it chains from.
-    private long segmentId; // the segment the next record is appended to; 0 before the first segment
-    private long segmentSize; // bytes that segment will hold once everything pending is written
+    private long segmentId; // the segment the next record is appended to, or the one before the first
+    private long segmentSize; // bytes that segment will hold once everything pending is written; 0 if no
+    // segment exists yet (a real one always holds at least its header)
     private int chain; // checksum the next record chains from (design 7.2)
 
     // Records appended but not yet handed to a flush task.
@@ -97,7 +103,8 @@ public final class DurableLog {
             Recovery recovery,
             long lastSegmentId,
             long lastSegmentSize,
-            int chain) {
+            int chain,
+            long firstSegmentId) {
         this.background = background;
         this.options = options;
         this.bugs = bugs;
@@ -105,20 +112,62 @@ public final class DurableLog {
         this.segmentId = lastSegmentId;
         this.segmentSize = lastSegmentSize;
         this.chain = chain;
-        this.writer = new SegmentWriter(storage, options, lastSegmentId);
+        this.writer = new SegmentWriter(storage, options, lastSegmentId, firstSegmentId);
     }
 
     /**
-     * Opens the log in {@code options.directory()}, creating it if needed, and replays every record.
-     *
-     * @param replay receives every durable record, oldest first, before this method returns
-     * @throws CorruptionException if flushed data is damaged; the node must refuse to start (design 7.8)
+     * Opens the log in {@code options.directory()}, creating it if needed, and replays every record. The same
+     * as {@link #open(Storage, TaskRunner, LogOptions, PlantedBugs, long, Consumer)} with every segment needed.
      */
     public static DurableLog open(
             Storage storage, TaskRunner background, LogOptions options, PlantedBugs bugs, Consumer<LogRecord> replay)
             throws IOException {
+        return open(storage, background, options, bugs, 1, replay);
+    }
+
+    /**
+     * Opens the log in {@code options.directory()}, creating it if needed, and replays every record from
+     * segment {@code firstNeeded} on.
+     *
+     * <p>Segments numbered below {@code firstNeeded} are obsolete: their records are safe elsewhere. Any left
+     * over, because a crash interrupted {@link #dropSegmentsBefore}, are deleted unread. If no segment from
+     * {@code firstNeeded} on exists, the next one created is numbered {@code firstNeeded}, never lower, so a
+     * new segment can never be mistaken for an obsolete one.
+     *
+     * @param firstNeeded the oldest segment whose records are still needed; 1 for all of them
+     * @param replay receives every durable record, oldest first, before this method returns
+     * @throws CorruptionException if flushed data is damaged, or a needed segment is missing; the node must
+     *     refuse to start (design 7.8)
+     */
+    public static DurableLog open(
+            Storage storage,
+            TaskRunner background,
+            LogOptions options,
+            PlantedBugs bugs,
+            long firstNeeded,
+            Consumer<LogRecord> replay)
+            throws IOException {
+        if (firstNeeded < 1) {
+            throw new IllegalArgumentException("segments are numbered from 1: " + firstNeeded);
+        }
         ensureDirectory(storage, options);
-        List<Long> ids = segmentIds(storage, options);
+        List<Long> found = new ArrayList<>();
+        for (String name : storage.list(options.directory())) {
+            options.parseSegmentId(name).ifPresent(found::add);
+        }
+        found.sort(null);
+        boolean droppedObsolete = false;
+        for (long id : found) {
+            if (id < firstNeeded) {
+                // Left over from an interrupted drop; oldest first, as in dropSegmentsBefore.
+                storage.delete(options.path(id));
+                droppedObsolete = true;
+            }
+        }
+        if (droppedObsolete) {
+            storage.syncDirectory(options.directory());
+        }
+        List<Long> ids = segmentIds(storage, options, firstNeeded);
         List<String> repairs = new ArrayList<>();
         long[] count = {0};
         Consumer<LogRecord> counting = record -> {
@@ -126,7 +175,7 @@ public final class DurableLog {
             replay.accept(record);
         };
 
-        long lastId = 0;
+        long lastId = firstNeeded - 1; // so the next segment created is numbered firstNeeded
         long lastSize = 0;
         int lastChain = 0;
         for (int i = 0; i < ids.size(); i++) {
@@ -192,7 +241,8 @@ public final class DurableLog {
             }
         }
         Recovery recovery = new Recovery(count[0], remaining, repairs);
-        return new DurableLog(storage, background, options, bugs, recovery, lastId, lastSize, lastChain);
+        long first = remaining == 0 ? lastId + 1 : ids.getFirst(); // the oldest segment that still exists
+        return new DurableLog(storage, background, options, bugs, recovery, lastId, lastSize, lastChain, first);
     }
 
     /** Who to tell about durability and failure. Set it before the first {@link #append}. */
@@ -223,7 +273,7 @@ public final class DurableLog {
         }
         int frameBytes = LogFormat.frameBytes(payload.length());
         boolean currentHasRecords = segmentSize > LogFormat.HEADER_BYTES;
-        if (segmentId == 0 || (currentHasRecords && segmentSize + frameBytes > options.segmentBytes())) {
+        if (segmentSize == 0 || (currentHasRecords && segmentSize + frameBytes > options.segmentBytes())) {
             startNextSegment();
         }
         chain = LogFormat.writeFrame(openRecords, chain, record.type(), payload);
@@ -246,6 +296,43 @@ public final class DurableLog {
     /** True once a flush has failed; the log then accepts no more appends. */
     public boolean isFailed() {
         return failed;
+    }
+
+    /**
+     * Makes the next record go into a new segment, and returns that segment's number. Every record appended
+     * before this call is in a lower-numbered segment. If the current segment holds no records yet, it is
+     * already such a boundary and its number is returned.
+     *
+     * <p>The storage engine calls this when it freezes a memtable: once that memtable is in an SSTable,
+     * every segment below the returned number is obsolete (design 6.4, 6.8).
+     */
+    public long startNewSegment() {
+        if (failed) {
+            throw new IllegalStateException("the log has stopped after a failed flush (design 7.7)");
+        }
+        if (segmentSize == 0 || segmentSize > LogFormat.HEADER_BYTES) {
+            startNextSegment();
+            flushIfIdle();
+        }
+        return segmentId;
+    }
+
+    /**
+     * Deletes every segment numbered below {@code segment}, oldest first, in the background. The caller
+     * must already have made their records durable elsewhere. A crash part-way through leaves some of them
+     * behind; the next {@link #open} with {@code firstNeeded = segment} finishes the job.
+     *
+     * @param segment a number returned by {@link #startNewSegment}
+     */
+    public void dropSegmentsBefore(long segment) {
+        if (segment > segmentId) {
+            throw new IllegalArgumentException("segment " + segment + " does not exist yet; newest is " + segmentId);
+        }
+        if (failed) {
+            return; // nothing more is written; the next open drops them
+        }
+        steps.add(new Step.DropBefore(segment));
+        flushIfIdle();
     }
 
     /**
@@ -321,6 +408,9 @@ public final class DurableLog {
 
         /** Append these framed records to the current segment. */
         record WriteRecords(byte[] bytes) implements Step {}
+
+        /** Delete every segment numbered below {@code segment}, oldest first. */
+        record DropBefore(long segment) implements Step {}
     }
 
     /** The file side of the log. Used only inside flush tasks, one at a time. */
@@ -329,22 +419,40 @@ public final class DurableLog {
         private final Storage storage;
         private final LogOptions options;
         private long segmentId;
+        private long oldestSegment; // the oldest segment that still exists
         private WritableFile file; // null until the first write of this process
 
-        SegmentWriter(Storage storage, LogOptions options, long segmentId) {
+        SegmentWriter(Storage storage, LogOptions options, long segmentId, long oldestSegment) {
             this.storage = storage;
             this.options = options;
             this.segmentId = segmentId;
+            this.oldestSegment = oldestSegment;
         }
 
         void write(List<Step> batch) throws IOException {
+            boolean wroteRecords = false;
             for (Step step : batch) {
                 switch (step) {
                     case Step.StartSegment start -> startSegment(start);
-                    case Step.WriteRecords records -> currentFile().write(records.bytes());
+                    case Step.WriteRecords records -> {
+                        currentFile().write(records.bytes());
+                        wroteRecords = true;
+                    }
+                    case Step.DropBefore drop -> dropBefore(drop.segment());
                 }
             }
-            currentFile().sync(false); // data and file length: all an append needs (design 7.6)
+            if (wroteRecords) {
+                currentFile().sync(false); // data and file length: all an append needs (design 7.6)
+            }
+        }
+
+        private void dropBefore(long segment) throws IOException {
+            // Oldest first, with the directory flushed after each, so a crash leaves a gap-free run behind.
+            while (oldestSegment < segment) {
+                storage.delete(options.path(oldestSegment));
+                storage.syncDirectory(options.directory());
+                oldestSegment++;
+            }
         }
 
         private void startSegment(Step.StartSegment start) throws IOException {
@@ -388,13 +496,21 @@ public final class DurableLog {
         }
     }
 
-    /** Segment ids found in the directory, ascending, checked to have no gap. */
-    private static List<Long> segmentIds(Storage storage, LogOptions options) throws IOException {
+    /**
+     * Segment ids found in the directory, ascending, checked to have no gap and to start at {@code
+     * firstNeeded} (or be empty).
+     */
+    private static List<Long> segmentIds(Storage storage, LogOptions options, long firstNeeded) throws IOException {
         List<Long> ids = new ArrayList<>();
         for (String name : storage.list(options.directory())) {
             options.parseSegmentId(name).ifPresent(ids::add);
         }
         ids.sort(null);
+        if (!ids.isEmpty() && ids.getFirst() != firstNeeded) {
+            // Segment firstNeeded was created and flushed before any later one, so if a later one exists,
+            // it must too.
+            throw new CorruptionException("log segment " + options.path(firstNeeded) + " is missing; found " + ids);
+        }
         for (int i = 1; i < ids.size(); i++) {
             if (ids.get(i) != ids.get(i - 1) + 1) {
                 // Segments are created in order and only ever deleted from the front, so a gap means a

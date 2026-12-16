@@ -103,6 +103,7 @@ public final class SimDisk implements Storage {
     private final List<Inode> inodes = new ArrayList<>();
     private final List<Dir> dirs = new ArrayList<>(List.of(root));
     private final TreeSet<String> locks = new TreeSet<>();
+    private long syncFailuresInjected;
     private long generation; // increases at every crash; handles from before it stop working
     private long crashCountdown; // 0 = no crash planned
     private long operations;
@@ -188,6 +189,14 @@ public final class SimDisk implements Storage {
         inode.durable[(int) byteOffset] ^= (byte) (1 << bit);
         inode.current[(int) byteOffset] ^= (byte) (1 << bit);
         trace.record("flip " + path + " " + byteOffset + " " + bit);
+    }
+
+    /**
+     * How many fsyncs this disk has failed on purpose. The simulator checks it whenever the code under test
+     * stops after a failure: no injected fault, no excuse (ADR 0031).
+     */
+    public long syncFailuresInjected() {
+        return syncFailuresInjected;
     }
 
     /** True if every byte and name on the disk is durable: nothing a crash could lose. For tests. */
@@ -371,6 +380,7 @@ public final class SimDisk implements Storage {
                 // Like Linux after a failed fsync: the unwritten pages are marked clean and dropped from the
                 // list of work, so they will never be written, though reads still see them (design 7.7).
                 inode.pending.clear();
+                syncFailuresInjected++;
                 trace.record("sync failed " + path);
                 throw new IOException("simulated fsync failure: " + path);
             }

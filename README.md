@@ -5,8 +5,9 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 1 of 10** (durable log and memtable). A single-node store that survives 10,000
-> simulated crashes against a reference model. Next: SSTables.
+> Status: **milestone 2 of 10** (SSTables). A single-node store with a write-ahead log, memtables flushed to
+> SSTables, and a manifest, that survives 10,000 simulated crashes against a reference model, hundreds of them
+> in the middle of a flush. Next: compaction.
 
 ## Build
 
@@ -24,11 +25,14 @@ mvn -pl tars-sim test -Dtest=EngineSimulationTest   # just the crash simulation
 [`EngineSimulation`](tars-sim/src/main/java/io/tarsdb/sim/EngineSimulation.java) runs the storage engine on a
 simulated disk that keeps only what a real disk guarantees: synced bytes survive a crash, unsynced bytes
 survive only as a random prefix (a torn write, sometimes zero-filled), and a new file's name survives only if
-its directory was synced. Each seed applies random writes and reads, crashes at a random disk operation or
-time, reopens the engine, and checks the rule: every acknowledged write is present, and the contents equal a
-reference map after some prefix of the issued writes. Some runs also fail an fsync, or flip a bit in a flushed
-log segment, which the engine must refuse to start on. A test runs seeds until 10,000 crashes have passed,
-replays seeds to check the run is deterministic, and switches on planted bugs to check they are caught.
+its directory was synced. Each seed applies random writes, reads and ordered scans, crashes at a random disk
+operation or time, reopens the engine, and checks the rule: every acknowledged write is present, and the
+contents equal a reference map after some prefix of the issued writes. Memtables are tiny, so flushes to
+SSTables run constantly and crashes land in the middle of them. Some runs also fail an fsync, or flip a bit in
+a flushed log segment or an SSTable: the engine must detect the damage, never return a wrong answer. A test
+runs seeds until 10,000 crashes have passed, replays seeds to check the run is deterministic, and switches on
+planted bugs to check they are caught: B11 and B12 (a flush that breaks the crash-safety ordering rule), B13
+and B15 (a log that mistakes corruption for a torn write, or ignores a failed fsync).
 
 ## Determinism rules
 
@@ -57,10 +61,10 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 
 | Module | Contents | Milestone |
 |---|---|---|
-| `tars-common` | Bytes, CRC32C, varints, byte reader/writer; the determinism rules | 0 |
+| `tars-common` | Bytes, CRC32C, XXH64, varints, byte reader/writer; the determinism rules | 0 |
 | `tars-env` | The `Env` interface: clock, timers, randomness, storage, network, background tasks | 0 |
 | `tars-log` | Durable append-only log: checksummed records, segments, group commit, torn-tail recovery | 1 |
-| `tars-storage` | LSM storage engine | 1–3 |
+| `tars-storage` | LSM storage engine: memtables, SSTables with bloom filters, block and table caches, manifest, scans | 1–3 |
 | `tars-raft` | Raft core and Raft log store (on `tars-log`) | 4–7 |
 | `tars-node` | State machine, sessions, event loop, message codec | 5 |
 | `tars-client` | Client library | 5 |
@@ -72,5 +76,8 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 
 ## Documents
 
-- [`docs/adr/`](docs/adr/): one decision record per design decision.
+- [`docs/adr/`](docs/adr/): one decision record per design decision; [the index](docs/adr/README.md) maps each
+  to the design section it fills in or changes.
+- [`docs/bugs/`](docs/bugs/): a write-up of every real bug the simulator found: symptom, seed, timeline, root
+  cause, fix, lesson.
 - Comments such as `// design 7.8` cite sections of the design document, which is kept outside this repository.

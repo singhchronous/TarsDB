@@ -12,9 +12,10 @@ import com.tngtech.archunit.lang.ArchRule;
 import java.util.Set;
 
 /**
- * The determinism rules of design section 5.4, as automated architecture tests.
+ * The determinism rules of design section 5.4, as automated architecture tests, made stricter than the
+ * design's wording (ADR 0018).
  *
- * <p>Code in the core modules ({@code tars-common}, {@code tars-env}, {@code tars-storage}, {@code tars-raft},
+ * <p>Code in the core modules ({@code tars-common}, {@code tars-env}, {@code tars-log}, {@code tars-storage}, {@code tars-raft},
  * {@code tars-node}, {@code tars-client}) must behave identically every time it is given the same inputs.
  * Otherwise the simulator cannot replay a failing seed. Each rule below bans one way that behaviour can
  * depend on something other than the inputs: the real clock, thread scheduling, unseeded randomness, real

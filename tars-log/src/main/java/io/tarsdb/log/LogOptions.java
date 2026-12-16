@@ -37,7 +37,7 @@ public record LogOptions(String directory, String fileSuffix, long segmentBytes,
         }
     }
 
-    /** Segment files are named by a six-digit, zero-padded id: {@code 000001.wal} (design 6.12). */
+    /** Segment files are named by a six-digit, zero-padded id: {@code 000001.wal} (design 6.12, ADR 0022). */
     String fileName(long segmentId) {
         // Padded by hand: String.format would use the default locale, which may not print ASCII digits.
         String digits = Long.toString(segmentId);

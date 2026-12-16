@@ -6,7 +6,7 @@ import io.tarsdb.common.Bytes;
 import io.tarsdb.common.Crc32c;
 
 /**
- * The bytes of a segment file: one header, then records (design 7.2, 7.3; ADR 0020 and 0021).
+ * The bytes of a segment file: one header, then records (design 7.2, 7.3; ADR 0020, 0021, 0022).
  *
  * <pre>
  * Segment header, 24 bytes:

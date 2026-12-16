@@ -1,7 +1,7 @@
 package io.tarsdb.env;
 
 /**
- * Everything non-deterministic a node can touch, behind one interface (design section 5.2).
+ * Everything non-deterministic a node can touch, behind one interface (design section 5.2, ADR 0002).
  *
  * <p>The database logic (storage engine, Raft, state machine, client library) never calls a real clock,
  * creates a thread, opens a socket or opens a file. It reaches the outside world only through an {@code Env}.

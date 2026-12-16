@@ -39,7 +39,11 @@ class DurableLogTest {
         }
 
         DurableLog open(SimDisk disk, PlantedBugs bugs) throws IOException {
-            log = DurableLog.open(disk, tasks, OPTIONS, bugs, record -> replayed.add(record.payload()));
+            return open(disk, bugs, 1);
+        }
+
+        DurableLog open(SimDisk disk, PlantedBugs bugs, long firstNeeded) throws IOException {
+            log = DurableLog.open(disk, tasks, OPTIONS, bugs, firstNeeded, record -> replayed.add(record.payload()));
             log.setListener(new DurableLog.Listener() {
                 @Override
                 public void onDurable(long ticket) {
@@ -239,5 +243,87 @@ class DurableLogTest {
         Process again = new Process(3, trace);
         again.open(disk, PlantedBugs.none());
         assertEquals(payloads(41), again.replayed);
+    }
+
+    // ---- Dropping old segments (design 6.10, ADR 0026) ----------------------------------------------------
+
+    /** Appends records 0 to 39 (several segments), draws a boundary, appends 40 to 44. */
+    private static long fillAcrossABoundary(Process process, SimDisk disk) throws IOException {
+        DurableLog log = process.open(disk, PlantedBugs.none());
+        for (int i = 0; i < 40; i++) {
+            int index = i;
+            process.kernel.schedule(i * 10_000L, "append", () -> log.append(new LogRecord(1, payload(index))));
+        }
+        process.kernel.runUntilIdle();
+        long boundary = log.startNewSegment();
+        for (int i = 40; i < 45; i++) {
+            log.append(new LogRecord(1, payload(i)));
+        }
+        process.kernel.runUntilIdle();
+        return boundary;
+    }
+
+    @Test
+    void droppedSegmentsAreGoneAndReplayStartsAtTheBoundary() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(1, trace);
+        long boundary = fillAcrossABoundary(first, disk);
+        assertTrue(boundary > 3, "the records should span several segments");
+        first.log.dropSegmentsBefore(boundary);
+        first.kernel.runUntilIdle();
+        assertEquals(LogOptionsNames.name(boundary), disk.list("log").getFirst());
+        disk.crash();
+
+        Process second = new Process(2, trace);
+        second.open(disk, PlantedBugs.none(), boundary);
+        assertEquals(payloads(45).subList(40, 45), second.replayed);
+    }
+
+    @Test
+    void obsoleteSegmentsLeftByACrashAreDeletedUnreadAtOpen() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(1, trace);
+        long boundary = fillAcrossABoundary(first, disk); // no drop: as if the crash came first
+        disk.crash();
+
+        Process second = new Process(2, trace);
+        second.open(disk, PlantedBugs.none(), boundary);
+        assertEquals(payloads(45).subList(40, 45), second.replayed);
+        assertEquals(LogOptionsNames.name(boundary), disk.list("log").getFirst());
+    }
+
+    @Test
+    void aNewSegmentNeverReusesAnObsoleteNumber() throws IOException {
+        // Every segment was dropped and the next one never made it to disk; the log must not restart at 1,
+        // or the next open would treat the new records as obsolete and delete them.
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process process = new Process(1, trace);
+        DurableLog log = process.open(disk, PlantedBugs.none(), 7);
+        log.append(new LogRecord(1, payload(0)));
+        process.kernel.runUntilIdle();
+        assertEquals(List.of(LogOptionsNames.name(7)), disk.list("log"));
+    }
+
+    @Test
+    void aMissingNeededSegmentRefusesToStart() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(1, trace);
+        long boundary = fillAcrossABoundary(first, disk);
+        disk.delete("log/" + LogOptionsNames.name(boundary));
+        disk.syncDirectory("log");
+        disk.crash();
+        assertThrows(CorruptionException.class, () -> new Process(2, trace).open(disk, PlantedBugs.none(), boundary));
+    }
+
+    /** Segment file names as the log writes them. */
+    private static final class LogOptionsNames {
+        static String name(long id) {
+            String digits = Long.toString(id);
+            return "0".repeat(Math.max(0, 6 - digits.length())) + digits + ".wal";
+        }
     }
 }

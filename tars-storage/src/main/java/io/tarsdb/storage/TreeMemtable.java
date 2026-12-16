@@ -2,6 +2,7 @@ package io.tarsdb.storage;
 
 import io.tarsdb.common.Bytes;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 
 /**
@@ -57,5 +58,24 @@ public final class TreeMemtable implements Memtable {
     @Override
     public int entryCount() {
         return entries.size();
+    }
+
+    @Override
+    public Optional<Entry> ceiling(InternalKey key) {
+        return entry(entries.ceilingEntry(key));
+    }
+
+    @Override
+    public Optional<Entry> higher(InternalKey key) {
+        return entry(entries.higherEntry(key));
+    }
+
+    @Override
+    public Optional<Entry> first() {
+        return entry(entries.firstEntry());
+    }
+
+    private static Optional<Entry> entry(Map.Entry<InternalKey, Bytes> found) {
+        return found == null ? Optional.empty() : Optional.of(new Entry(found.getKey(), found.getValue()));
     }
 }

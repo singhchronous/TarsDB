@@ -7,8 +7,8 @@ import java.util.Optional;
 /**
  * The storage engine as the rest of the system sees it (design 6.1).
  *
- * <p>Milestone 1 provides writes and point reads. Ordered scans, checkpoints and the flushed sequence
- * arrive with SSTables (milestones 2 and 3) and snapshots (milestone 7).
+ * <p>Reads may touch SSTables on disk, so they can fail with {@link IOException}; damage found while reading
+ * is a {@link io.tarsdb.common.CorruptionException}. Checkpoints arrive with snapshots in milestone 7.
  */
 public interface KvEngine extends AutoCloseable {
 
@@ -19,10 +19,16 @@ public interface KvEngine extends AutoCloseable {
     void write(WriteBatch batch, long sequence);
 
     /** The current value of {@code key}, or empty if it is absent or deleted. */
-    Optional<Bytes> get(Bytes key);
+    Optional<Bytes> get(Bytes key) throws IOException;
+
+    /** An ordered scan of the live keys as they are now (ADR 0029). */
+    KvIterator iterator();
 
     /** The sequence of the last batch written, including any recovered at open; 0 if none. */
     long lastSequence();
+
+    /** Every write up to this sequence is in SSTables (design 6.1). Under Raft, replay starts after it. */
+    long flushedSequence();
 
     @Override
     void close() throws IOException;
