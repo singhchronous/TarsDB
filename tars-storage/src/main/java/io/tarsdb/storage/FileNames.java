@@ -44,6 +44,13 @@ final class FileNames {
         return parseNumber(name.substring(0, name.length() - TABLE_SUFFIX.length()));
     }
 
+    /** The number of an engine log segment named like {@code 000007.wal}, if it is one. */
+    static OptionalLong parseLogSegment(String name) {
+        return name.endsWith(LOG_SUFFIX)
+                ? parseNumber(name.substring(0, name.length() - LOG_SUFFIX.length()))
+                : OptionalLong.empty();
+    }
+
     /** The number of a manifest named {@code name}, if it is one. */
     static OptionalLong parseManifest(String name) {
         if (!name.startsWith(MANIFEST_PREFIX)) {
@@ -53,7 +60,7 @@ final class FileNames {
     }
 
     /** Padded by hand: String.format uses the default locale, which may not print ASCII digits. */
-    private static String padded(long number) {
+    static String padded(long number) {
         String digits = Long.toString(number);
         return "0".repeat(Math.max(0, 6 - digits.length())) + digits;
     }

@@ -59,7 +59,7 @@ final class BlockCache {
         return loaded;
     }
 
-    /** Drops every block of one file; used when the file is deleted (milestone 3). */
+    /** Drops every block of one file; used when the file is deleted. */
     void evictFile(long fileNumber) {
         Iterator<Map.Entry<Key, Block>> it = blocks.entrySet().iterator();
         while (it.hasNext()) {

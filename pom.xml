@@ -51,6 +51,9 @@
     <enforcer-plugin.version>3.7.0</enforcer-plugin.version>
     <jar-plugin.version>3.5.1</jar-plugin.version>
     <spotless-plugin.version>3.12.0</spotless-plugin.version>
+    <shade-plugin.version>3.6.2</shade-plugin.version>
+    <hdrhistogram.version>2.2.2</hdrhistogram.version>
+    <rocksdb.version>11.14.0</rocksdb.version>
     <palantir-java-format.version>2.103.0</palantir-java-format.version>
   </properties>
 
@@ -120,6 +123,17 @@
         <version>${project.version}</version>
       </dependency>
 
+      <!-- Benchmarks only (design 15): latency histograms, and the reference engine (15.1, principle 4). -->
+      <dependency>
+        <groupId>org.hdrhistogram</groupId>
+        <artifactId>HdrHistogram</artifactId>
+        <version>${hdrhistogram.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>org.rocksdb</groupId>
+        <artifactId>rocksdbjni</artifactId>
+        <version>${rocksdb.version}</version>
+      </dependency>
       <dependency>
         <groupId>org.junit</groupId>
         <artifactId>junit-bom</artifactId>
@@ -206,6 +220,11 @@
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-enforcer-plugin</artifactId>
           <version>${enforcer-plugin.version}</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-shade-plugin</artifactId>
+          <version>${shade-plugin.version}</version>
         </plugin>
         <plugin>
           <groupId>com.diffplug.spotless</groupId>

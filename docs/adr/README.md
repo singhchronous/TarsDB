@@ -29,15 +29,16 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | 5.3 Modules | [0016](0016-package-and-group-io-tarsdb.md), [0020](0020-tars-log-module.md) | Package root `io.tarsdb`; **Changes**: new module `tars-log` between env and storage/raft |
 | 5.4 The determinism rules | [0018](0018-strict-determinism-rules.md) | **Changes**: stricter bans than the design's wording |
 | 5.6 The Raft core | [0003](0003-raft-core-pure-step-function.md) | Pure step function returning a Ready batch |
-| 5.7 Threads in the real runtime | [0024](0024-group-commit-as-a-task.md) | No log writer thread; one in-flight flush task |
-| 6.1 Interface | [0029](0029-point-in-time-scans.md) | Scans see the engine as of the moment they begin |
+| 5.7 Threads in the real runtime | [0024](0024-group-commit-as-a-task.md), [0034](0034-background-work-and-back-pressure.md) | No log writer thread; one in-flight flush task; one background job and one deletion task |
+| 6.1 Interface | [0029](0029-point-in-time-scans.md), [0033](0033-scans-pin-their-files.md) | Scans see the engine as of the moment they begin, and must be closed |
 | 6.2 Keys inside the engine | [0030](0030-sstable-byte-layout.md) | On disk: user key, then 8 bytes of sequence << 8 \| type |
 | 6.4 The engine's own WAL | [0007](0007-raft-log-is-the-wal.md), [0020](0020-tars-log-module.md), [0026](0026-engine-log-numbering-and-dropping.md) | Off under Raft; built on `tars-log`; segments keep their own numbers and are dropped once flushed |
 | 6.5 SSTable file format | [0017](0017-little-endian-fixed-integers.md), [0027](0027-xxh64-for-bloom-filters.md), [0030](0030-sstable-byte-layout.md) | Little-endian; XXH64 for the filter; exact footer, index, filter and properties layout |
-| 6.7 Levels and compaction | [0006](0006-leveled-compaction.md), [0029](0029-point-in-time-scans.md) | Leveled compaction; scans merge every source |
+| 6.7 Levels and compaction | [0006](0006-leveled-compaction.md), [0029](0029-point-in-time-scans.md), [0032](0032-compaction-picking.md), [0033](0033-scans-pin-their-files.md) | Leveled compaction; scans merge every source; ties, rotation and output cuts; versions kept for open scans |
 | 6.8 The manifest | [0026](0026-engine-log-numbering-and-dropping.md), [0028](0028-manifest-format-and-life-cycle.md) | Log number semantics; manifest byte format, rewritten at every open |
-| 6.9 The ordering rule | [0028](0028-manifest-format-and-life-cycle.md) | One background job at a time owns the manifest |
+| 6.9 The ordering rule | [0028](0028-manifest-format-and-life-cycle.md), [0033](0033-scans-pin-their-files.md), [0034](0034-background-work-and-back-pressure.md) | One background job at a time owns the manifest; inputs deleted once no scan reads them |
 | 6.10 Recovery | [0026](0026-engine-log-numbering-and-dropping.md), [0028](0028-manifest-format-and-life-cycle.md) | Obsolete segments deleted unread; a fresh manifest at every open |
+| 6.11 Back-pressure | [0034](0034-background-work-and-back-pressure.md) | A stall level the caller obeys; a slowdown is 1 ms per write |
 | 6.12 Files on disk | [0022](0022-segment-header-and-names.md), [0026](0026-engine-log-numbering-and-dropping.md), [0028](0028-manifest-format-and-life-cycle.md) | `.wal` numbers are separate from `.sst` numbers; `CURRENT` holds a name and a newline |
 | 7 The Raft log and durability | [0020](0020-tars-log-module.md) | The log is a shared module used by both engine and Raft |
 | 7.1–7.2 What survives, record format | [0008](0008-term-and-vote-in-log-stream.md) | Term and vote as records in the log stream |
@@ -52,12 +53,14 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | 9.3–9.4 Reads | [0011](0011-readindex-default.md) | ReadIndex by default |
 | 10 Snapshots | [0012](0012-snapshots-hard-linked-sstables.md) | Hard-linked SSTable sets |
 | 11.1 Wire protocol | [0013](0013-hand-written-binary-protocol.md), [0017](0017-little-endian-fixed-integers.md) | Hand-written frames, little-endian |
+| 11.7 Command-line tools | [0035](0035-real-runtime-tools-and-benchmarks.md) | `verify`, `dump-sst`, `dump-log` in tars-server, logic beside the formats |
 | 12.4 Simulated disk | [0025](0025-simulated-disk-crash-model.md) | The crash model in detail |
 | 12.8 Engine simulator | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | SSTables damaged too; a failure needs an injected fault |
 | 13.2 Linearizability checker | [0014](0014-own-linearizability-checker.md) | Our own checker, cross-checked with Porcupine |
 | 13.5 Planted bugs | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | **Changes**: B11 and B12 planted in milestone 2, not 3 |
 | 14.1 Layers of testing | [0019](0019-build-tooling-versions.md) | JUnit, jqwik, ArchUnit versions |
-| 17.1 Milestones | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | **Changes**: B11 and B12 detection moved earlier |
+| 15.2–15.3 Benchmark method, engine benchmarks | [0035](0035-real-runtime-tools-and-benchmarks.md) | **Changes**: engine benchmarks are closed loop; results only from native Linux |
+| 17.1 Milestones | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0035](0035-real-runtime-tools-and-benchmarks.md) | **Changes**: B11 and B12 detection moved earlier; real files and threads built in milestone 3; the first benchmark page waits for Linux |
 | 17.4 Repository layout | [0016](0016-package-and-group-io-tarsdb.md) | Group and package `io.tarsdb` |
 | 17.5 Coding conventions | [0019](0019-build-tooling-versions.md) | Formatter and enforcer settings |
 | 18.1 Decisions made | [0001](0001-java-25.md)–[0015](0015-fixed-membership.md) | One record per decision in the design's table |
@@ -97,3 +100,7 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | [0029](0029-point-in-time-scans.md) | Scans see the engine as of the moment they begin | 6.1, 6.7 | Fills a gap |
 | [0030](0030-sstable-byte-layout.md) | SSTable byte layout details | 6.2, 6.5 | Fills a gap |
 | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | B11 and B12 planted in milestone 2; SSTables damaged in simulation | 12.8, 13.5, 17.1 | Changes |
+| [0032](0032-compaction-picking.md) | How a compaction is picked, and where its outputs are cut | 6.7 | Fills a gap |
+| [0033](0033-scans-pin-their-files.md) | Open scans keep the versions and files they need | 6.1, 6.7, 6.9 | Fills a gap |
+| [0034](0034-background-work-and-back-pressure.md) | One background job at a time, flush first; back-pressure as a signal | 5.7, 6.9, 6.11 | Fills a gap |
+| [0035](0035-real-runtime-tools-and-benchmarks.md) | Real files, tools and benchmark harness now; results from Linux | 11.7, 15.2, 15.3, 17.1 | Changes |

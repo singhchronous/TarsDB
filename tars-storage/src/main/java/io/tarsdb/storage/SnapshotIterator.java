@@ -15,27 +15,44 @@ import java.io.IOException;
  * </ul>
  *
  * <p>Versions newer than the snapshot are ignored. They were written after the scan began.
+ *
+ * <p>Closing it runs {@code onClose}, which tells the engine the scan no longer needs its files.
  */
 final class SnapshotIterator implements KvIterator {
 
     private final InternalIterator merged;
     private final long snapshot;
+    private final Runnable onClose;
     private Bytes key; // null when not on a key
     private Bytes value;
+    private boolean closed;
 
-    SnapshotIterator(InternalIterator merged, long snapshot) {
+    SnapshotIterator(InternalIterator merged, long snapshot, Runnable onClose) {
         this.merged = merged;
         this.snapshot = snapshot;
+        this.onClose = onClose;
+    }
+
+    @Override
+    public void close() {
+        if (!closed) {
+            closed = true;
+            key = null;
+            value = null;
+            onClose.run();
+        }
     }
 
     @Override
     public void seekToFirst() throws IOException {
+        requireOpen();
         merged.seekToFirst();
         findNextLive(null);
     }
 
     @Override
     public void seek(Bytes target) throws IOException {
+        requireOpen();
         // The first version of target no newer than the snapshot: newer ones sort before it.
         merged.seek(new InternalKey(target, snapshot, ValueType.PUT));
         findNextLive(null);
@@ -84,7 +101,14 @@ final class SnapshotIterator implements KvIterator {
         }
     }
 
+    private void requireOpen() {
+        if (closed) {
+            throw new IllegalStateException("the scan is closed");
+        }
+    }
+
     private void requireValid() {
+        requireOpen();
         if (key == null) {
             throw new IllegalStateException("the iterator is not on a key");
         }

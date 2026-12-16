@@ -42,7 +42,8 @@ final class TableCache implements AutoCloseable {
         if (table != null) {
             return table;
         }
-        table = Table.open(storage, directory + "/" + meta.fileName(), meta, blockCache);
+        String path = directory.isEmpty() ? meta.fileName() : directory + "/" + meta.fileName();
+        table = Table.open(storage, path, meta, blockCache);
         tables.put(meta.number(), table);
         Iterator<Map.Entry<Long, Table>> it = tables.entrySet().iterator();
         while (tables.size() > capacity && it.hasNext()) {
@@ -51,6 +52,23 @@ final class TableCache implements AutoCloseable {
             eldest.close();
         }
         return table;
+    }
+
+    /**
+     * Forgets a table that is about to be deleted: closes it if open, and drops its blocks from the block
+     * cache, so the cache never holds a dead file's data.
+     */
+    void evict(long fileNumber) throws IOException {
+        Table table = tables.remove(fileNumber);
+        blockCache.evictFile(fileNumber);
+        if (table != null) {
+            table.close();
+        }
+    }
+
+    /** The cache of data blocks that tables opened here share. */
+    BlockCache blockCache() {
+        return blockCache;
     }
 
     /** Number of tables open now. */

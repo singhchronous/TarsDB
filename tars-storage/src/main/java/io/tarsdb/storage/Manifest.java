@@ -112,6 +112,32 @@ final class Manifest {
         return new Writer(file, number);
     }
 
+    /**
+     * Records {@code edit} (which turns the current version into {@code after}): step 4 of the ordering rule
+     * (design 6.9). Appends it to {@code current}, or, if {@code newManifest} is given, writes a new manifest
+     * holding all of {@code after}, switches {@code CURRENT} to it and deletes the old one (ADR 0028).
+     *
+     * @return the active manifest afterwards
+     */
+    static Writer commit(
+            Storage storage,
+            String directory,
+            Writer current,
+            OptionalLong newManifest,
+            VersionEdit edit,
+            Version after)
+            throws IOException {
+        if (newManifest.isEmpty()) {
+            current.append(edit);
+            return current;
+        }
+        Writer next = create(storage, directory, newManifest.getAsLong(), after);
+        current.close();
+        storage.delete(directory + "/" + FileNames.manifest(current.number()));
+        storage.syncDirectory(directory);
+        return next;
+    }
+
     /** The manifest number named by the {@code CURRENT} file at {@code path}. */
     private static long readCurrent(Storage storage, String path) throws IOException {
         byte[] data;

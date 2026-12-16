@@ -6,6 +6,7 @@ import io.tarsdb.common.DecodeException;
 import io.tarsdb.env.Storage;
 import io.tarsdb.storage.TableFormat.BlockHandle;
 import java.io.IOException;
+import java.util.Optional;
 
 /**
  * An open SSTable: its file, with the index and filter blocks held in memory (design 6.5, 6.6).
@@ -55,11 +56,26 @@ final class Table implements AutoCloseable {
      * @throws CorruptionException if anything does not match
      */
     static Table open(Storage storage, String path, FileMeta meta, BlockCache blockCache) throws IOException {
+        return open(storage, path, meta.number(), Optional.of(meta), blockCache);
+    }
+
+    /**
+     * Opens a table no manifest describes, such as an orphan, for the verify and dump tools: every fixed part
+     * is checked against the others, and the file's description is taken from its own properties block.
+     */
+    static Table inspect(Storage storage, String path, long number, BlockCache blockCache) throws IOException {
+        return open(storage, path, number, Optional.empty(), blockCache);
+    }
+
+    private static Table open(
+            Storage storage, String path, long number, Optional<FileMeta> expected, BlockCache blockCache)
+            throws IOException {
         Storage.ReadableFile file = storage.openRead(path);
         try {
             long size = file.size();
-            if (size != meta.size()) {
-                throw new CorruptionException(path + " is " + size + " bytes; the manifest says " + meta.size());
+            if (expected.isPresent() && size != expected.get().size()) {
+                throw new CorruptionException(path + " is " + size + " bytes; the manifest says "
+                        + expected.get().size());
             }
             if (size < TableFormat.FOOTER_BYTES) {
                 throw new CorruptionException(path + " is too short to be an SSTable");
@@ -77,6 +93,7 @@ final class Table implements AutoCloseable {
             } catch (DecodeException | IllegalArgumentException e) {
                 throw new CorruptionException(path + ": " + e.getMessage(), e);
             }
+            FileMeta meta = expected.orElse(new FileMeta(number, size, properties.smallest(), properties.largest()));
             if (!properties.smallest().equals(meta.smallest())
                     || !properties.largest().equals(meta.largest())) {
                 throw new CorruptionException(path + " holds keys " + properties.smallest() + " to "

@@ -84,7 +84,7 @@ class IteratorTest {
                 }
             }
         }
-        SnapshotIterator scan = new SnapshotIterator(merge(spread(entries, sources)), snapshot);
+        SnapshotIterator scan = new SnapshotIterator(merge(spread(entries, sources)), snapshot, () -> {});
         TreeMap<Bytes, Bytes> seen = new TreeMap<>();
         List<Bytes> order = new ArrayList<>();
         for (scan.seekToFirst(); scan.isValid(); scan.next()) {
@@ -107,7 +107,7 @@ class IteratorTest {
         TreeMemtable memtable = new TreeMemtable();
         memtable.apply(WriteBatch.of(new WriteBatch.Put(Bytes.ofUtf8("a"), Bytes.ofUtf8("1"))), 1);
         memtable.apply(WriteBatch.of(new WriteBatch.Put(Bytes.ofUtf8("c"), Bytes.ofUtf8("3"))), 2);
-        SnapshotIterator scan = new SnapshotIterator(merge(List.of(memtable)), 2);
+        SnapshotIterator scan = new SnapshotIterator(merge(List.of(memtable)), 2, () -> {});
         scan.seekToFirst();
         assertEquals(Bytes.ofUtf8("a"), scan.key());
         // New writes arrive while the scan is open, both before and after its position.

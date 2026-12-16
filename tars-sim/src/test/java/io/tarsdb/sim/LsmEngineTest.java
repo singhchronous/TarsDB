@@ -9,6 +9,7 @@ import io.tarsdb.common.Bytes;
 import io.tarsdb.common.CorruptionException;
 import io.tarsdb.common.PlantedBugs;
 import io.tarsdb.env.Storage;
+import io.tarsdb.storage.CompactionOptions;
 import io.tarsdb.storage.KvIterator;
 import io.tarsdb.storage.LsmEngine;
 import io.tarsdb.storage.WriteBatch;
@@ -20,11 +21,15 @@ import java.util.Optional;
 import java.util.TreeMap;
 import org.junit.jupiter.api.Test;
 
-/** The engine with SSTables on the simulated disk: flush, reopen, recovery's checks (design 6.3, 6.8, 6.10). */
+/**
+ * The engine with SSTables on the simulated disk: flush, compaction, reopen, recovery's checks (design 6.3,
+ * 6.7, 6.8, 6.10).
+ */
 class LsmEngineTest {
 
     private static LsmEngine.Options options(long memtableBytes, long manifestBytes) {
-        return new LsmEngine.Options("engine", 4096, memtableBytes, 128, 1 << 12, 2, manifestBytes);
+        return new LsmEngine.Options(
+                "engine", 4096, memtableBytes, 128, 1 << 12, 2, manifestBytes, CompactionOptions.defaults());
     }
 
     private static final class Process {
@@ -67,12 +72,82 @@ class LsmEngineTest {
             Bytes key = b("k" + i);
             assertEquals(Optional.ofNullable(model.get(key)), engine.get(key), "key " + key);
         }
+        assertEquals(model, scanAll(engine));
+    }
+
+    private static TreeMap<Bytes, Bytes> scanAll(LsmEngine engine) throws IOException {
         TreeMap<Bytes, Bytes> scanned = new TreeMap<>();
-        KvIterator it = engine.iterator();
-        for (it.seekToFirst(); it.isValid(); it.next()) {
+        try (KvIterator it = engine.iterator()) {
+            for (it.seekToFirst(); it.isValid(); it.next()) {
+                scanned.put(it.key(), it.value());
+            }
+        }
+        return scanned;
+    }
+
+    /** Tiny levels: level 0 compacts at 2 files, level 1 holds 1 KiB, each level 2x the last, 512-byte files. */
+    private static LsmEngine.Options tinyLevels() {
+        return new LsmEngine.Options(
+                "engine", 4096, 300, 128, 1 << 12, 4, 1 << 20, new CompactionOptions(2, 6, 10, 1024, 2, 512));
+    }
+
+    private static List<String> tables(SimDisk disk) throws IOException {
+        List<String> names = new ArrayList<>();
+        for (String name : disk.list("engine")) {
+            if (name.endsWith(".sst")) {
+                names.add(name);
+            }
+        }
+        return names;
+    }
+
+    @Test
+    void compactionMovesDataDownAndKeepsEveryAnswer() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(disk, trace, 1, tinyLevels());
+        TreeMap<Bytes, Bytes> model = fill(first, 2_000);
+        LsmEngine.Stats stats = first.engine.stats();
+        assertTrue(stats.compactions() > 20, "compactions: " + stats);
+        assertTrue(stats.droppedVersions() > 0 && stats.droppedTombstones() > 0, "nothing dropped: " + stats);
+        List<Integer> perLevel = first.engine.filesPerLevel();
+        assertTrue(perLevel.get(0) < 2, "level 0 should have been compacted: " + perLevel);
+        assertTrue(perLevel.get(2) + perLevel.get(3) > 0, "nothing reached level 2 or 3: " + perLevel);
+        assertFalse(first.engine.backgroundWorkPending(), "quiet engine with work due: " + perLevel);
+        // Replaced files are gone from the disk: only live ones remain.
+        assertEquals(first.engine.liveTables(), tables(disk).size());
+        assertMatches(first.engine, model);
+        first.engine.close();
+        disk.crash();
+
+        Process second = new Process(disk, trace, 2, tinyLevels());
+        assertEquals(perLevel, second.engine.filesPerLevel());
+        assertMatches(second.engine, model);
+    }
+
+    @Test
+    void anOpenScanKeepsCompactedFilesUntilItIsClosed() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process process = new Process(disk, trace, 1, tinyLevels());
+        TreeMap<Bytes, Bytes> before = fill(process, 300);
+        KvIterator it = process.engine.iterator();
+        it.seekToFirst();
+        List<String> pinned = tables(disk);
+
+        fill(process, 1_500); // compactions replace every file the scan reads
+        assertTrue(process.engine.stats().compactions() > 5);
+        assertTrue(tables(disk).containsAll(pinned), "a file an open scan reads was deleted");
+        TreeMap<Bytes, Bytes> scanned = new TreeMap<>();
+        for (; it.isValid(); it.next()) {
             scanned.put(it.key(), it.value());
         }
-        assertEquals(model, scanned);
+        assertEquals(before, scanned, "the scan must see the engine as it was when it began");
+
+        it.close();
+        process.kernel.runUntilIdle(); // the deletion task
+        assertEquals(process.engine.liveTables(), tables(disk).size(), "replaced files outlived the scan");
+        assertThrows(IllegalStateException.class, it::seekToFirst);
     }
 
     @Test
@@ -81,7 +156,7 @@ class LsmEngineTest {
         SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
         Process first = new Process(disk, trace, 1, options(400, 1 << 20));
         TreeMap<Bytes, Bytes> model = fill(first, 300);
-        assertTrue(first.engine.liveTables() > 5, "tiny memtables should have flushed many times");
+        assertTrue(first.engine.stats().flushes() > 5, "tiny memtables should have flushed many times");
         assertTrue(first.engine.flushedSequence() > 0);
         assertMatches(first.engine, model);
         long flushed = first.engine.flushedSequence();
@@ -195,6 +270,7 @@ class LsmEngineTest {
         for (; it.isValid(); it.next()) {
             scanned.put(it.key(), it.value());
         }
+        it.close();
         assertEquals(model, scanned);
     }
 

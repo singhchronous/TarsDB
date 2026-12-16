@@ -19,9 +19,49 @@
       <groupId>io.tarsdb</groupId>
       <artifactId>tars-node</artifactId>
     </dependency>
+    <!-- The offline tools (design 11.7) read engine files directly. -->
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-storage</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-log</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.tarsdb</groupId>
+      <artifactId>tars-common</artifactId>
+    </dependency>
     <dependency>
       <groupId>io.tarsdb</groupId>
       <artifactId>tars-env-real</artifactId>
     </dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <!-- One runnable jar, target/tars.jar, holding the tool and everything it needs. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-shade-plugin</artifactId>
+        <executions>
+          <execution>
+            <phase>package</phase>
+            <goals>
+              <goal>shade</goal>
+            </goals>
+            <configuration>
+              <finalName>tars</finalName>
+              <createDependencyReducedPom>false</createDependencyReducedPom>
+              <transformers>
+                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                  <mainClass>io.tarsdb.server.Tars</mainClass>
+                </transformer>
+              </transformers>
+            </configuration>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>

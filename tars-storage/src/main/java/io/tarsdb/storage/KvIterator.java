@@ -12,14 +12,19 @@ import java.io.IOException;
  *
  * <p>Not positioned when created: call {@link #seekToFirst} or {@link #seek} first.
  *
+ * <p><b>Close it.</b> To keep its promise, an open scan keeps alive every file and every old version of a key
+ * it may still need: compaction leaves them in place until the scan is closed (ADR 0033). A scan never
+ * closed keeps that data on disk until the engine closes.
+ *
  * <pre>{@code
- * KvIterator it = engine.iterator();
- * for (it.seekToFirst(); it.isValid(); it.next()) {
- *     use(it.key(), it.value());
+ * try (KvIterator it = engine.iterator()) {
+ *     for (it.seekToFirst(); it.isValid(); it.next()) {
+ *         use(it.key(), it.value());
+ *     }
  * }
  * }</pre>
  */
-public interface KvIterator {
+public interface KvIterator extends AutoCloseable {
 
     /** Moves to the smallest live key. */
     void seekToFirst() throws IOException;
@@ -38,4 +43,8 @@ public interface KvIterator {
 
     /** Moves to the next live key. Only while {@link #isValid}. */
     void next() throws IOException;
+
+    /** Releases what the scan keeps alive. Afterwards every other method throws. Closing twice is harmless. */
+    @Override
+    void close();
 }

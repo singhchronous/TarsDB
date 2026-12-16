@@ -16,20 +16,28 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.TreeMap;
 
 /**
- * The storage engine in standalone mode: a write-ahead log, memtables, and SSTables recorded in a manifest
- * (design 6).
+ * The storage engine in standalone mode: a write-ahead log, memtables, and SSTables in levels, recorded in a
+ * manifest (design 6).
  *
  * <p><b>Writing.</b> A write is appended to the log, then applied to the active memtable, so a read sees it
- * at once. It is <em>durable</em> only when the log's group commit has flushed it; the {@link
- * DurabilityListener} reports that, and only then may anyone be told the write is saved (design 4.1).
+ * at once. It is <em>durable</em> only when the log's group commit has flushed it; the {@link Listener}
+ * reports that, and only then may anyone be told the write is saved (design 4.1).
  *
  * <p><b>Flushing</b> (design 6.3). When the active memtable reaches its size limit it is <em>frozen</em>:
  * it becomes read-only and a new one takes its place. At that moment the log starts a new segment, so every
- * write in the frozen memtable lies in older segments (ADR 0026). A background {@link FlushJob} writes the frozen
- * memtable to a level-0 SSTable and records it in the manifest. Once that is durable, the older log segments
- * hold nothing that is not also in an SSTable, and are deleted.
+ * write in the frozen memtable lies in older segments (ADR 0026). A background {@link FlushJob} writes the
+ * frozen memtable to a level-0 SSTable and records it in the manifest. Once that is durable, the older log
+ * segments hold nothing that is not also in an SSTable, and are deleted.
+ *
+ * <p><b>Compacting</b> (design 6.7). When a level grows past its limit, a background {@link CompactionJob}
+ * merges some of its files into the level below and records the swap in the manifest. The replaced files are
+ * deleted afterwards, once no open scan reads them (ADR 0033).
+ *
+ * <p><b>Back-pressure</b> (design 6.11). If writes outrun flushing and compaction, {@link #writeStall} asks
+ * the caller to slow down or stop, and the listener hears each change.
  *
  * <p><b>Reading</b> (design 6.6). The active memtable, then frozen memtables newest first, then level-0
  * files newest first, then each deeper level. The first layer that knows the key answers, whether with a
@@ -38,27 +46,31 @@ import java.util.OptionalLong;
  * <p><b>Opening</b> (design 6.10). Read the manifest; check every live file exists with the recorded size;
  * delete orphans; start a fresh manifest; replay the log from the recorded log number into a fresh memtable.
  *
- * <p><b>Threads.</b> Every public method runs on the event loop. One background job (a flush) runs at a time
- * and touches only its new file and the manifest; its result is installed on the event loop.
+ * <p><b>Threads.</b> Every public method runs on the event loop. One background job, a flush or a
+ * compaction, runs at a time, flushes first (ADR 0028, ADR 0034); it touches only its new files and the
+ * manifest, and its result is installed on the event loop. Deleting replaced files is a separate small task.
  *
- * <p>Under Raft (milestone 5, ADR 0007) the engine's log is switched off, because the Raft log already holds every
- * command (design 6.4). Compaction and back-pressure arrive in milestone 3.
+ * <p>Under Raft (milestone 5, ADR 0007) the engine's log is switched off, because the Raft log already holds
+ * every command (design 6.4).
  */
 public final class LsmEngine implements KvEngine {
 
-    /** Told when writes become durable, or when the engine must stop. Called on the event loop. */
-    public interface DurabilityListener {
+    /** Told when writes become durable, when the engine must stop, and when back-pressure changes. */
+    public interface Listener {
 
         /** Every write with a sequence up to and including {@code sequence} is durable. */
         void onDurable(long sequence);
 
         /** A log flush or a background job failed; the engine refuses further writes and the node must stop. */
         void onFailure(Exception error);
+
+        /** {@link #writeStall} changed to {@code stall} (design 6.11). */
+        default void onWriteStall(WriteStall stall) {}
     }
 
     /**
-     * Engine settings. The simulator uses tiny values so that flushes, block boundaries, cache evictions and
-     * manifest switches happen constantly (design 12.8).
+     * Engine settings. The simulator uses tiny values so that flushes, compactions, block boundaries, cache
+     * evictions and manifest switches happen constantly (design 12.8).
      *
      * @param directory the engine's directory inside the data directory (design 11.3)
      * @param logSegmentBytes size at which the log starts a new segment
@@ -66,7 +78,8 @@ public final class LsmEngine implements KvEngine {
      * @param blockBytes target size of an SSTable data block (design 6.5)
      * @param blockCacheBytes byte budget of the block cache (design 6.6)
      * @param tableCacheFiles most SSTables kept open (design 6.6)
-     * @param manifestBytes size past which the next flush starts a new manifest (ADR 0028)
+     * @param manifestBytes size past which the next job starts a new manifest (ADR 0028)
+     * @param compaction levels, compaction triggers and back-pressure thresholds (design 6.7, 6.11)
      */
     public record Options(
             String directory,
@@ -75,9 +88,13 @@ public final class LsmEngine implements KvEngine {
             int blockBytes,
             long blockCacheBytes,
             int tableCacheFiles,
-            long manifestBytes) {
+            long manifestBytes,
+            CompactionOptions compaction) {
 
         public Options {
+            if (directory.isEmpty() || directory.startsWith("/")) {
+                throw new IllegalArgumentException("the engine directory is a sub-directory of the data directory");
+            }
             if (memtableBytes < 1
                     || blockBytes < 1
                     || blockCacheBytes < 0
@@ -87,13 +104,52 @@ public final class LsmEngine implements KvEngine {
             }
         }
 
-        /** Production defaults (design 6.3, 6.5, 6.6; ADR 0028). */
+        /** Production defaults (design 6.3, 6.5, 6.6, 6.7; ADR 0028). */
         public static Options defaults() {
-            return new Options("engine", 64L << 20, 16L << 20, 4 << 10, 64L << 20, 500, 4L << 20);
+            return new Options(
+                    "engine", 64L << 20, 16L << 20, 4 << 10, 64L << 20, 500, 4L << 20, CompactionOptions.defaults());
         }
     }
 
-    private static final DurabilityListener NO_LISTENER = new DurabilityListener() {
+    /**
+     * Counters since open, for the simulator's report and the benchmarks' amplification figures (design
+     * 15.3, 16.2).
+     *
+     * @param flushes flushes completed
+     * @param compactions compactions completed, trivial moves included
+     * @param trivialMoves compactions that moved a file down without rewriting it
+     * @param userBytesWritten bytes of keys and values in the batches written
+     * @param logBytesWritten bytes appended to the log: headers and record frames
+     * @param flushBytesWritten bytes of SSTables written by flushes
+     * @param compactionBytesRead bytes of SSTables read by compactions
+     * @param compactionBytesWritten bytes of SSTables written by compactions
+     * @param droppedVersions old versions compactions discarded
+     * @param droppedTombstones tombstones compactions discarded
+     * @param filesDeleted replaced SSTables deleted
+     * @param pointReads point reads served
+     * @param filesChecked SSTables whose range covered a point read's key, so that their filter (and maybe
+     *     their data) was consulted
+     * @param blockCacheHits data blocks found in the block cache, for reads and scans
+     * @param blockCacheMisses data blocks read from disk, for reads and scans
+     */
+    public record Stats(
+            long flushes,
+            long compactions,
+            long trivialMoves,
+            long userBytesWritten,
+            long logBytesWritten,
+            long flushBytesWritten,
+            long compactionBytesRead,
+            long compactionBytesWritten,
+            long droppedVersions,
+            long droppedTombstones,
+            long filesDeleted,
+            long pointReads,
+            long filesChecked,
+            long blockCacheHits,
+            long blockCacheMisses) {}
+
+    private static final Listener NO_LISTENER = new Listener() {
         @Override
         public void onDurable(long sequence) {}
 
@@ -112,6 +168,9 @@ public final class LsmEngine implements KvEngine {
      */
     private record Frozen(Memtable memtable, long lastSequence, long logNumber) {}
 
+    /** An open scan: what it sees, and the version whose files it reads. */
+    private record OpenScan(long snapshot, Version version) {}
+
     /** What {@link #open} rebuilt, handed to the constructor. */
     private record Recovered(
             DurableLog log,
@@ -121,11 +180,14 @@ public final class LsmEngine implements KvEngine {
             long lastSequence,
             List<String> notes) {}
 
+    private final Storage storage;
     private final TaskRunner background;
     private final Options options;
     private final Storage.Lock lock;
     private final DurableLog log;
     private final FlushJob flushJob;
+    private final CompactionJob compactionJob;
+    private final CompactionPicker picker;
     private final TableCache tables;
     private final List<String> openNotes;
 
@@ -133,15 +195,34 @@ public final class LsmEngine implements KvEngine {
     private final ArrayDeque<Frozen> frozen = new ArrayDeque<>(); // newest first
     private Version version;
     private Manifest.Writer manifest; // handed to the running job; never used while one runs
-    private long nextFileNumber;
+    private long nextFileNumber; // only jobs take numbers, and one runs at a time
     private boolean jobRunning;
-    private long flushes;
+    private boolean compacting; // the running job is a compaction
+    private boolean deleting;
+
+    private final TreeMap<Long, OpenScan> scans = new TreeMap<>(); // by scan id
+    private long nextScanId;
+    private final TreeMap<Long, FileMeta> replaced = new TreeMap<>(); // compacted away, not yet deleted
 
     private final ArrayDeque<PendingWrite> notYetDurable = new ArrayDeque<>();
     private long lastSequence;
     private long durableSequence;
     private boolean failed;
-    private DurabilityListener listener = NO_LISTENER;
+    private WriteStall stall = WriteStall.NONE;
+    private Listener listener = NO_LISTENER;
+
+    private long flushes;
+    private long compactions;
+    private long trivialMoves;
+    private long userBytesWritten;
+    private long flushBytesWritten;
+    private long compactionBytesRead;
+    private long compactionBytesWritten;
+    private long droppedVersions;
+    private long droppedTombstones;
+    private long filesDeleted;
+    private long pointReads;
+    private long filesChecked;
 
     private LsmEngine(
             Storage storage,
@@ -150,6 +231,7 @@ public final class LsmEngine implements KvEngine {
             PlantedBugs bugs,
             Storage.Lock lock,
             Recovered recovered) {
+        this.storage = storage;
         this.background = background;
         this.options = options;
         this.lock = lock;
@@ -162,6 +244,13 @@ public final class LsmEngine implements KvEngine {
         this.durableSequence = recovered.lastSequence(); // what recovery found is on disk
         this.openNotes = List.copyOf(recovered.notes());
         this.flushJob = new FlushJob(storage, options.directory(), options.blockBytes(), bugs);
+        this.compactionJob = new CompactionJob(
+                storage,
+                options.directory(),
+                options.blockBytes(),
+                options.compaction().targetFileBytes(),
+                bugs);
+        this.picker = new CompactionPicker(options.compaction());
         this.tables = new TableCache(
                 storage, options.directory(), new BlockCache(options.blockCacheBytes()), options.tableCacheFiles());
     }
@@ -233,10 +322,7 @@ public final class LsmEngine implements KvEngine {
             Memtable memtable = new TreeMemtable();
             long[] last = {version.flushedSequence()};
             LogOptions logOptions = new LogOptions(
-                    directory,
-                    FileNames.LOG_SUFFIX,
-                    options.logSegmentBytes(),
-                    WriteBatch.MAX_VALUE_BYTES + (64 << 10));
+                    directory, FileNames.LOG_SUFFIX, options.logSegmentBytes(), WalRecords.MAX_PAYLOAD_BYTES);
             DurableLog log = DurableLog.open(storage, background, logOptions, bugs, version.logNumber(), record -> {
                 WalRecords.Decoded decoded = decode(record);
                 // Segments from the log number on hold only writes newer than the flushed sequence: the
@@ -256,6 +342,7 @@ public final class LsmEngine implements KvEngine {
                     lock,
                     new Recovered(log, memtable, version, manifest, last[0], notes));
             log.setListener(engine.new LogListener());
+            engine.maybeStartJob(); // a level may already be over its limit
             return engine;
         } catch (IOException | RuntimeException e) {
             // Refusing to start: let go of the directory.
@@ -292,8 +379,8 @@ public final class LsmEngine implements KvEngine {
         }
     }
 
-    /** Who to tell when writes become durable. */
-    public void setDurabilityListener(DurabilityListener listener) {
+    /** Who to tell when writes become durable, when the engine fails, and when back-pressure changes. */
+    public void setListener(Listener listener) {
         this.listener = listener;
     }
 
@@ -309,6 +396,7 @@ public final class LsmEngine implements KvEngine {
         long ticket = log.append(new LogRecord(WalRecords.WRITE_BATCH, WalRecords.encode(sequence, batch)));
         active.apply(batch, sequence);
         lastSequence = sequence;
+        userBytesWritten += batch.userBytes();
         notYetDurable.addLast(new PendingWrite(ticket, sequence));
         if (active.approximateBytes() >= options.memtableBytes()) {
             freeze();
@@ -320,18 +408,54 @@ public final class LsmEngine implements KvEngine {
         long logNumber = log.startNewSegment(); // every write in the frozen memtable is in older segments
         frozen.addFirst(new Frozen(active, lastSequence, logNumber));
         active = new TreeMemtable();
-        maybeStartFlush();
+        maybeStartJob();
+        reportStall();
     }
 
-    /** Starts flushing the oldest frozen memtable, unless a job is already running. */
-    private void maybeStartFlush() {
-        if (jobRunning || failed || frozen.isEmpty()) {
+    /**
+     * How far behind background work is (design 6.11): STOP at the level-0 stop threshold or with more than
+     * two frozen memtables waiting, SLOWDOWN at the level-0 slowdown threshold, otherwise NONE.
+     */
+    public WriteStall writeStall() {
+        int levelZero = version.files(0).size();
+        CompactionOptions limits = options.compaction();
+        if (levelZero >= limits.level0Stop() || frozen.size() > 2) {
+            return WriteStall.STOP;
+        }
+        if (levelZero >= limits.level0Slowdown()) {
+            return WriteStall.SLOWDOWN;
+        }
+        return WriteStall.NONE;
+    }
+
+    private void reportStall() {
+        WriteStall now = writeStall();
+        if (now != stall) {
+            stall = now;
+            listener.onWriteStall(now);
+        }
+    }
+
+    /**
+     * Starts the next background job, unless one is running: a flush if a memtable is waiting, otherwise a
+     * compaction if a level is over its limit. Flushes go first because frozen memtables hold memory and
+     * stop writes sooner than a full level 0 does (ADR 0034).
+     */
+    private void maybeStartJob() {
+        if (jobRunning || failed) {
             return;
         }
+        if (!frozen.isEmpty()) {
+            startFlush();
+            return;
+        }
+        picker.pick(version).ifPresent(this::startCompaction);
+    }
+
+    private void startFlush() {
         Frozen oldest = frozen.peekLast();
         long fileNumber = nextFileNumber++;
-        OptionalLong newManifest =
-                manifest.size() >= options.manifestBytes() ? OptionalLong.of(nextFileNumber++) : OptionalLong.empty();
+        OptionalLong newManifest = takeManifestNumberIfDue();
         FlushJob.Input input = new FlushJob.Input(
                 oldest.memtable(),
                 fileNumber,
@@ -348,15 +472,37 @@ public final class LsmEngine implements KvEngine {
                 outcome -> flushDone(oldest, outcome));
     }
 
+    private void startCompaction(Compaction compaction) {
+        OptionalLong newManifest = takeManifestNumberIfDue(); // before the outputs' numbers: see Input
+        CompactionJob.Input input =
+                new CompactionJob.Input(compaction, version, oldestSnapshot(), nextFileNumber, manifest, newManifest);
+        jobRunning = true;
+        compacting = true;
+        background.submit(
+                "compact level " + compaction.level() + " ("
+                        + compaction.allInputs().size() + " files)",
+                () -> compactionJob.run(input),
+                outcome -> compactionDone(compaction, outcome));
+    }
+
+    /** A new manifest's number, if the active one has grown past its limit (ADR 0028). */
+    private OptionalLong takeManifestNumberIfDue() {
+        return manifest.size() >= options.manifestBytes() ? OptionalLong.of(nextFileNumber++) : OptionalLong.empty();
+    }
+
+    /** The oldest sequence any reader may still look at: the oldest open scan's, or the newest write. */
+    private long oldestSnapshot() {
+        long oldest = lastSequence;
+        for (OpenScan scan : scans.values()) {
+            oldest = Math.min(oldest, scan.snapshot());
+        }
+        return oldest;
+    }
+
     private void flushDone(Frozen flushed, Outcome<FlushJob.Result> outcome) {
         jobRunning = false;
         switch (outcome) {
-            case Outcome.Failure<FlushJob.Result> failure -> {
-                // Most likely a failed fsync, which may have lost data the manifest now relies on: stop
-                // for good (design 7.7). Recovery decides what survived.
-                failed = true;
-                listener.onFailure(failure.error());
-            }
+            case Outcome.Failure<FlushJob.Result> failure -> fail(failure.error());
             case Outcome.Success<FlushJob.Result> success -> {
                 FlushJob.Result result = success.value();
                 if (frozen.peekLast() != flushed) {
@@ -364,17 +510,108 @@ public final class LsmEngine implements KvEngine {
                 }
                 version = result.version();
                 manifest = result.manifest();
+                nextFileNumber = version.nextFileNumber();
                 frozen.removeLast();
                 flushes++;
+                flushBytesWritten += result.file().size();
                 // Step 5 of the ordering rule: the SSTable is recorded, so the old segments may go.
                 log.dropSegmentsBefore(version.logNumber());
-                maybeStartFlush();
+                maybeStartJob();
+                reportStall();
             }
         }
     }
 
+    private void compactionDone(Compaction compaction, Outcome<CompactionJob.Result> outcome) {
+        jobRunning = false;
+        compacting = false;
+        switch (outcome) {
+            case Outcome.Failure<CompactionJob.Result> failure -> fail(failure.error());
+            case Outcome.Success<CompactionJob.Result> success -> {
+                CompactionJob.Result result = success.value();
+                version = result.version();
+                manifest = result.manifest();
+                nextFileNumber = version.nextFileNumber();
+                picker.compacted(compaction);
+                compactions++;
+                compactionBytesRead += result.bytesRead();
+                compactionBytesWritten += result.bytesWritten();
+                droppedVersions += result.droppedVersions();
+                droppedTombstones += result.droppedTombstones();
+                if (compaction.isTrivialMove()) {
+                    trivialMoves++;
+                } else {
+                    // Step 8: the inputs are no longer in the version; delete them once no scan reads them.
+                    for (FileMeta file : compaction.allInputs()) {
+                        replaced.put(file.number(), file);
+                    }
+                    deleteReplacedFiles();
+                }
+                maybeStartJob();
+                reportStall();
+            }
+        }
+    }
+
+    /**
+     * Most likely a failed fsync, which may have lost data the manifest relies on: stop for good (design
+     * 7.7). Recovery decides what survived.
+     */
+    private void fail(Exception error) {
+        failed = true;
+        listener.onFailure(error);
+    }
+
+    /**
+     * Deletes replaced files that no open scan's version names (ADR 0033). The files are already out of the
+     * manifest, so a crash before or during this only leaves orphans, which the next open deletes.
+     */
+    private void deleteReplacedFiles() {
+        if (deleting || replaced.isEmpty()) {
+            return;
+        }
+        List<FileMeta> unused = new ArrayList<>();
+        for (FileMeta file : replaced.values()) {
+            boolean pinned = scans.values().stream()
+                    .anyMatch(scan -> scan.version().allFiles().contains(file));
+            if (!pinned) {
+                unused.add(file);
+            }
+        }
+        if (unused.isEmpty()) {
+            return;
+        }
+        for (FileMeta file : unused) {
+            replaced.remove(file.number());
+            try {
+                tables.evict(file.number());
+            } catch (IOException e) {
+                // Closing a read handle cannot lose data; the delete below still goes ahead.
+            }
+        }
+        deleting = true;
+        String directory = options.directory();
+        background.submit(
+                "delete " + unused.size() + " replaced files",
+                () -> {
+                    for (FileMeta file : unused) {
+                        storage.delete(directory + "/" + file.fileName());
+                    }
+                    return unused.size();
+                },
+                outcome -> {
+                    deleting = false;
+                    // A failed delete loses nothing: the file is an orphan, removed at the next open.
+                    if (outcome instanceof Outcome.Success<Integer> success) {
+                        filesDeleted += success.value();
+                    }
+                    deleteReplacedFiles();
+                });
+    }
+
     @Override
     public Optional<Bytes> get(Bytes key) throws IOException {
+        pointReads++;
         return switch (lookup(key)) {
             case Lookup.Value value -> Optional.of(value.value());
             case Lookup.Tombstone _, Lookup.Missing _ -> Optional.empty();
@@ -395,6 +632,7 @@ public final class LsmEngine implements KvEngine {
         }
         for (FileMeta file : version.files(0)) { // newest first; ranges overlap
             if (Version.covers(file, key)) {
+                filesChecked++;
                 found = tables.get(file).get(key);
                 if (!(found instanceof Lookup.Missing)) {
                     return found;
@@ -402,8 +640,9 @@ public final class LsmEngine implements KvEngine {
             }
         }
         for (int level = 1; level < Version.LEVELS; level++) {
-            Optional<FileMeta> file = fileCovering(version.files(level), key);
+            Optional<FileMeta> file = version.fileCovering(level, key);
             if (file.isPresent()) {
+                filesChecked++;
                 found = tables.get(file.get()).get(key);
                 if (!(found instanceof Lookup.Missing)) {
                     return found;
@@ -413,28 +652,9 @@ public final class LsmEngine implements KvEngine {
         return new Lookup.Missing();
     }
 
-    /** In a level with disjoint ranges, sorted by key: binary search for the one file that could hold it. */
-    private static Optional<FileMeta> fileCovering(List<FileMeta> files, Bytes key) {
-        int low = 0;
-        int high = files.size() - 1;
-        while (low <= high) {
-            int middle = (low + high) >>> 1;
-            FileMeta file = files.get(middle);
-            if (file.largest().userKey().compareTo(key) < 0) {
-                low = middle + 1;
-            } else if (file.smallest().userKey().compareTo(key) > 0) {
-                high = middle - 1;
-            } else {
-                return Optional.of(file);
-            }
-        }
-        return Optional.empty();
-    }
-
     /**
-     * An ordered scan of the engine as it is now; later writes are invisible to it (ADR 0029). Files are
-     * never deleted in milestone 2, so a scan may be kept across flushes. Milestone 3's compaction deletes
-     * files, and must then keep alive the files an open scan reads.
+     * An ordered scan of the engine as it is now; later writes are invisible to it (ADR 0029). Until it is
+     * closed, compaction keeps every version it may see and every file it reads (ADR 0033).
      */
     @Override
     public KvIterator iterator() {
@@ -446,7 +666,12 @@ public final class LsmEngine implements KvEngine {
         for (FileMeta file : version.allFiles()) {
             sources.add(new TableIterator(tables, file));
         }
-        return new SnapshotIterator(new MergingIterator(sources), lastSequence);
+        long id = nextScanId++;
+        scans.put(id, new OpenScan(lastSequence, version));
+        return new SnapshotIterator(new MergingIterator(sources), lastSequence, () -> {
+            scans.remove(id);
+            deleteReplacedFiles();
+        });
     }
 
     @Override
@@ -474,14 +699,66 @@ public final class LsmEngine implements KvEngine {
         return openNotes;
     }
 
-    /** Flushes completed since open. */
-    public long flushesCompleted() {
-        return flushes;
+    /** Counters since open. */
+    public Stats stats() {
+        return new Stats(
+                flushes,
+                compactions,
+                trivialMoves,
+                userBytesWritten,
+                log.bytesAppended(),
+                flushBytesWritten,
+                compactionBytesRead,
+                compactionBytesWritten,
+                droppedVersions,
+                droppedTombstones,
+                filesDeleted,
+                pointReads,
+                filesChecked,
+                tables.blockCache().hits(),
+                tables.blockCache().misses());
     }
 
-    /** True while a flush is running in the background. */
-    public boolean flushInFlight() {
-        return jobRunning;
+    /** True while a log flush, a flush, a compaction or a file deletion runs in the background. */
+    public boolean backgroundBusy() {
+        return jobRunning || deleting || log.flushInFlight();
+    }
+
+    /** True while a memtable flush is the running job. */
+    public boolean flushRunning() {
+        return jobRunning && !compacting;
+    }
+
+    /** True while a compaction is the running job. */
+    public boolean compactionRunning() {
+        return compacting;
+    }
+
+    /** True if a flush or compaction is due, or files wait to be deleted. */
+    public boolean backgroundWorkPending() {
+        return !frozen.isEmpty()
+                || picker.pick(version).isPresent()
+                || replaced.values().stream()
+                        .anyMatch(file -> scans.values().stream()
+                                .noneMatch(scan -> scan.version().allFiles().contains(file)));
+    }
+
+    /** Number of live SSTables in each level, from level 0 down. */
+    public List<Integer> filesPerLevel() {
+        List<Integer> counts = new ArrayList<>();
+        for (int level = 0; level < Version.LEVELS; level++) {
+            counts.add(version.files(level).size());
+        }
+        return counts;
+    }
+
+    /** Total bytes of live SSTables in each level, from level 0 down. */
+    public List<Long> bytesPerLevel() {
+        List<Long> bytes = new ArrayList<>();
+        for (int level = 0; level < Version.LEVELS; level++) {
+            bytes.add(version.levelBytes(level));
+        }
+        return bytes;
     }
 
     /** Number of live SSTables. */
@@ -489,14 +766,20 @@ public final class LsmEngine implements KvEngine {
         return version.allFiles().size();
     }
 
+    /** Number of scans not yet closed. */
+    public int openScans() {
+        return scans.size();
+    }
+
     /**
      * Closes the files. Writes not yet durable may be lost, exactly as in a crash. Only valid while no
-     * background work is in flight.
+     * background work is in flight. Replaced files still pinned by open scans stay on disk as orphans, which
+     * the next open deletes.
      */
     @Override
     public void close() throws IOException {
-        if (jobRunning) {
-            throw new IllegalStateException("close while a flush is in flight");
+        if (backgroundBusy()) {
+            throw new IllegalStateException("close while background work is in flight");
         }
         log.close();
         manifest.close();
@@ -534,8 +817,7 @@ public final class LsmEngine implements KvEngine {
 
         @Override
         public void onFailure(Exception error) {
-            failed = true;
-            listener.onFailure(error);
+            fail(error);
         }
     }
 }

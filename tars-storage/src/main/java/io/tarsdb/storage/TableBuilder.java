@@ -86,6 +86,11 @@ final class TableBuilder {
         }
     }
 
+    /** Bytes written so far plus the data block being built: what the file would be if finished now, roughly. */
+    long estimatedFileBytes() {
+        return offset + data.estimatedSize();
+    }
+
     /** True if no entry has been added. An empty SSTable is never written. */
     boolean isEmpty() {
         return entries == 0;

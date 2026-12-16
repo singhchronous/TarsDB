@@ -4,9 +4,11 @@ import io.tarsdb.common.Bytes;
 import io.tarsdb.common.CorruptionException;
 import io.tarsdb.common.PlantedBugs;
 import io.tarsdb.log.LogFormat;
+import io.tarsdb.storage.CompactionOptions;
 import io.tarsdb.storage.KvIterator;
 import io.tarsdb.storage.LsmEngine;
 import io.tarsdb.storage.WriteBatch;
+import io.tarsdb.storage.WriteStall;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -24,8 +26,11 @@ import java.util.TreeMap;
  *   <li>Open the engine on the simulated disk and check what it recovered against the reference model,
  *       with a point read of every key and a full ordered scan.
  *   <li>Apply random writes, reads and scans at random virtual times. Track which writes were acknowledged
- *       as durable. Check every read and scan against the model. Memtables are tiny, so flushes to SSTables
- *       run constantly and the crashes land in the middle of them (design 12.8).
+ *       as durable. Check every read and scan against the model. Memtables, files and levels are tiny, so
+ *       flushes and compactions run constantly and the crashes land in the middle of them (design 12.8).
+ *       Some scans stay open across later writes and compactions, and must still see the engine exactly as
+ *       it was when they began (ADR 0029, ADR 0033). Writes respect the engine's back-pressure (design
+ *       6.11).
  *   <li>Crash: at a random disk operation, at a random time, when an fsync fails, or once all is quiet.
  *       Apply the crash to the disk. Sometimes also flip a bit in a file that holds flushed data: an older
  *       log segment or an SSTable.
@@ -44,6 +49,10 @@ import java.util.TreeMap;
  * recovery check's full scan always reaches. Detection ends the run: a node that refuses to serve is a lost
  * node, and here there is no other node to take over.
  *
+ * <p><b>No forgotten work.</b> When a cycle runs until quiet, the engine must not be sitting on a flush or
+ * compaction that is due, or on replaced files nobody reads: that would be a scheduling bug, and with
+ * back-pressure it would stop writes for good.
+ *
  * <p>Everything random comes from the seed, so a failing seed replays exactly.
  */
 public final class EngineSimulation {
@@ -59,6 +68,7 @@ public final class EngineSimulation {
      * @param blockCacheBytes a small block cache, so blocks are evicted and read again
      * @param tableCacheFiles a small table cache, so tables are closed and reopened
      * @param manifestBytes a small manifest limit, so flushes switch manifests
+     * @param compaction tiny levels and files, so compactions run constantly and reach the deepest levels
      * @param operationsPerCycle the most client operations between two crashes
      * @param syncFailureProbability chance that one fsync fails
      * @param zeroFillProbability chance that a torn write's lost part reads as zeros
@@ -74,6 +84,7 @@ public final class EngineSimulation {
             long blockCacheBytes,
             int tableCacheFiles,
             long manifestBytes,
+            CompactionOptions compaction,
             int operationsPerCycle,
             double syncFailureProbability,
             double zeroFillProbability,
@@ -82,7 +93,8 @@ public final class EngineSimulation {
 
         static Settings from(SplitMix64 random) {
             return new Settings(
-                    (int) random.nextLongBetween(1, 32),
+                    // Usually few keys, so writes collide; sometimes many, so there is data for deep levels.
+                    (int) (random.chance(0.5) ? random.nextLongBetween(1, 32) : random.nextLongBetween(32, 400)),
                     random.nextInt(64),
                     random.nextLongBetween(64, 2048),
                     // Mostly tiny, so flushes overlap crashes; sometimes large, so most crashes hit the log.
@@ -91,11 +103,25 @@ public final class EngineSimulation {
                     random.nextLongBetween(0, 16_384),
                     (int) random.nextLongBetween(1, 8),
                     random.nextLongBetween(128, 4096),
+                    compactionOptions(random),
                     (int) random.nextLongBetween(1, 80),
                     random.chance(0.3) ? 0.05 : 0.0,
                     random.chance(0.5) ? 0.5 : 0.0,
                     random.chance(0.3) ? 0.05 : 0.0,
                     random.nextLongBetween(10_000, 3_000_000));
+        }
+
+        private static CompactionOptions compactionOptions(SplitMix64 random) {
+            int trigger = (int) random.nextLongBetween(1, 4);
+            int slowdown = trigger + random.nextInt(4);
+            int stop = slowdown + random.nextInt(4);
+            return new CompactionOptions(
+                    trigger,
+                    slowdown,
+                    stop,
+                    random.nextLongBetween(128, 2048),
+                    (int) random.nextLongBetween(2, 3),
+                    random.nextLongBetween(128, 2048));
         }
 
         LsmEngine.Options engineOptions() {
@@ -106,7 +132,8 @@ public final class EngineSimulation {
                     blockBytes,
                     blockCacheBytes,
                     tableCacheFiles,
-                    manifestBytes);
+                    manifestBytes,
+                    compaction);
         }
     }
 
@@ -120,6 +147,12 @@ public final class EngineSimulation {
      * @param scans full or partial scans checked against the model
      * @param flushes memtables flushed to SSTables
      * @param crashesDuringFlush crashes that struck while a flush was in flight
+     * @param compactions compactions completed, trivial moves included
+     * @param crashesDuringCompaction crashes that struck while a compaction was in flight
+     * @param droppedTombstones tombstones compactions discarded
+     * @param deepestLevel the deepest level that held a file
+     * @param longScans scans kept open across later writes, checked when they finished
+     * @param stalledWrites writes held back by back-pressure
      * @param tornTails torn log tails cut off and torn manifest edits ignored while recovering
      * @param corruptionDetectedIn the suffix of the damaged file ({@code .wal} or {@code .sst}) if the run
      *     ended because the engine correctly detected a bit flip
@@ -136,6 +169,12 @@ public final class EngineSimulation {
             long scans,
             long flushes,
             int crashesDuringFlush,
+            long compactions,
+            int crashesDuringCompaction,
+            long droppedTombstones,
+            int deepestLevel,
+            long longScans,
+            long stalledWrites,
             int tornTails,
             Optional<String> corruptionDetectedIn,
             long traceHash,
@@ -183,7 +222,19 @@ public final class EngineSimulation {
     private long scans;
     private long flushes;
     private int crashesDuringFlush;
+    private long compactions;
+    private int crashesDuringCompaction;
+    private long droppedTombstones;
+    private int deepestLevel;
+    private long longScans;
+    private long stalledWrites;
     private int tornTails;
+
+    /** A scan kept open while the workload goes on, with the model as it was when the scan began. */
+    private record LongScan(KvIterator iterator, TreeMap<Bytes, Bytes> model, List<String> seen) {}
+
+    private final List<LongScan> openScans = new ArrayList<>(); // of the current process
+    private boolean crashInNextCompaction; // this cycle's crash strikes inside a compaction
     private long valueCounter;
     private long time;
 
@@ -250,8 +301,19 @@ public final class EngineSimulation {
                             "a bit flip in live SSTable " + flipped.get() + " was not detected by a full scan");
                 }
                 runWorkload(kernel, engine);
-                flushes += engine.flushesCompleted();
-                if (engine.flushInFlight()) {
+                LsmEngine.Stats stats = engine.stats();
+                flushes += stats.flushes();
+                compactions += stats.compactions();
+                droppedTombstones += stats.droppedTombstones();
+                List<Integer> perLevel = engine.filesPerLevel();
+                for (int level = 0; level < perLevel.size(); level++) {
+                    if (perLevel.get(level) > 0) {
+                        deepestLevel = Math.max(deepestLevel, level);
+                    }
+                }
+                if (engine.compactionRunning()) {
+                    crashesDuringCompaction++; // the crash below cuts a compaction short
+                } else if (engine.flushRunning()) {
                     crashesDuringFlush++; // the crash below cuts a flush short
                 }
             } catch (CheckFailed failed) {
@@ -260,6 +322,7 @@ public final class EngineSimulation {
                 return corruption(flipped, e);
             }
             time = kernel.nanoTime() + 1_000_000;
+            openScans.clear(); // the process is gone, and its scans with it
             crashDisk();
             flipped = maybeFlipBit();
         }
@@ -281,7 +344,7 @@ public final class EngineSimulation {
 
     private void runWorkload(SimKernel kernel, LsmEngine engine) {
         long syncFailuresBefore = disk.syncFailuresInjected();
-        engine.setDurabilityListener(new LsmEngine.DurabilityListener() {
+        engine.setListener(new LsmEngine.Listener() {
             @Override
             public void onDurable(long sequence) {
                 long issuedUpTo = recoveredSequence + issuedSince.size();
@@ -307,29 +370,64 @@ public final class EngineSimulation {
         int operations = workload.nextInt(settings.operationsPerCycle() + 1);
         long window = 1 + operations * (settings.maxTaskNanos() / 4);
         for (int i = 0; i < operations; i++) {
-            kernel.schedule(workload.nextLong(window), "client operation", () -> clientOperation(engine));
+            kernel.schedule(workload.nextLong(window), "client operation", () -> clientOperation(kernel, engine));
         }
-        switch (faults.nextInt(3)) {
-            // Early crashes mostly tear a log write; later ones mostly land inside a flush.
-            case 0 ->
+        boolean untilQuiet = false;
+        crashInNextCompaction = false;
+        switch (faults.nextInt(6)) {
+            // Early crashes mostly tear a log write; later ones mostly land inside a flush. Two chances in
+            // six, like crashes inside a compaction: both need the most luck to hit.
+            case 0, 4 ->
                 disk.crashBeforeOperation(
                         faults.chance(0.5) ? faults.nextLongBetween(1, 8) : faults.nextLongBetween(1, 60));
+            // Inside a compaction: armed by the first client operation that finds one waiting to run.
+            case 3, 5 -> crashInNextCompaction = true;
             case 1 ->
                 kernel.schedule(faults.nextLong(window + 1), "crash", () -> {
                     throw new SimulatedCrash("at a random time");
                 });
-            default -> {} // run until quiet, then crash
+            default -> untilQuiet = true; // run until quiet, then crash
         }
         try {
             kernel.runUntilIdle();
         } catch (SimulatedCrash crash) {
             trace.record(crash.getMessage());
+            return;
+        }
+        if (untilQuiet) {
+            finishLongScans();
+            kernel.runUntilIdle(); // closing scans may free files to delete
+            if (engine.backgroundWorkPending()) {
+                throw new CheckFailed("the engine went quiet with work still due: files per level "
+                        + engine.filesPerLevel() + ", bytes per level " + engine.bytesPerLevel());
+            }
         }
     }
 
-    private void clientOperation(LsmEngine engine) {
+    /** Stops after this many back-to-back stalls of one write: background work has stopped for good. */
+    private static final int MAX_STALLS_PER_WRITE = 10_000;
+
+    private void clientOperation(SimKernel kernel, LsmEngine engine) {
+        clientOperation(kernel, engine, 0);
+    }
+
+    private void clientOperation(SimKernel kernel, LsmEngine engine, int stalls) {
+        if (crashInNextCompaction && engine.compactionRunning()) {
+            // The job has been submitted but not yet run: crash at one of its own disk operations (or at
+            // a log write that gets in first).
+            crashInNextCompaction = false;
+            disk.crashBeforeOperation(faults.nextLongBetween(1, 40));
+        }
         Bytes key = keys.get(workload.nextInt(keys.size()));
         try {
+            if (!openScans.isEmpty() && workload.chance(0.2)) {
+                advanceLongScan(openScans.get(workload.nextInt(openScans.size())));
+                return;
+            }
+            if (workload.chance(0.03)) {
+                startLongScan(engine);
+                return;
+            }
             if (workload.chance(0.05)) {
                 checkScan(engine, issued, workload.chance(0.5) ? Optional.of(key) : Optional.empty(), "scan");
                 return;
@@ -345,6 +443,18 @@ public final class EngineSimulation {
             }
         } catch (IOException e) {
             throw new CheckFailed("read failed on a disk that never fails reads: " + e);
+        }
+        // design 6.11: hold the write back while the engine asks for it, then try again.
+        WriteStall stall = engine.writeStall();
+        boolean slowed = stall == WriteStall.SLOWDOWN && stalls == 0;
+        if (stall == WriteStall.STOP || slowed) {
+            if (stalls >= MAX_STALLS_PER_WRITE) {
+                throw new CheckFailed("writes stopped for good: files per level " + engine.filesPerLevel());
+            }
+            stalledWrites++;
+            long delay = slowed ? WriteStall.SLOWDOWN_DELAY_MICROS * 1_000 : 1 + settings.maxTaskNanos() / 4;
+            kernel.schedule(delay, "stalled write", () -> clientOperation(kernel, engine, stalls + 1));
+            return;
         }
         WriteBatch.Builder batch = WriteBatch.builder();
         int size = (int) workload.nextLongBetween(1, 3);
@@ -427,23 +537,73 @@ public final class EngineSimulation {
     /** A scan from the start, or from {@code from}, must list exactly the model's keys and values. */
     private void checkScan(LsmEngine engine, TreeMap<Bytes, Bytes> model, Optional<Bytes> from, String what)
             throws IOException {
-        KvIterator it = engine.iterator();
-        if (from.isPresent()) {
-            it.seek(from.get());
-        } else {
-            it.seekToFirst();
+        List<String> seen = new ArrayList<>();
+        try (KvIterator it = engine.iterator()) {
+            if (from.isPresent()) {
+                it.seek(from.get());
+            } else {
+                it.seekToFirst();
+            }
+            for (; it.isValid(); it.next()) {
+                seen.add(it.key() + "=" + it.value());
+            }
         }
         Map<Bytes, Bytes> expected = from.isPresent() ? model.tailMap(from.get(), true) : model;
-        List<String> seen = new ArrayList<>();
-        for (; it.isValid(); it.next()) {
-            seen.add(it.key() + "=" + it.value());
-        }
         List<String> wanted = new ArrayList<>();
         expected.forEach((k, v) -> wanted.add(k + "=" + v));
         scans++;
         if (!seen.equals(wanted)) {
             throw new CheckFailed(what + (from.isPresent() ? " from " + from.get() : "") + " returned " + seen
                     + ", expected " + wanted);
+        }
+    }
+
+    /**
+     * Opens a scan to be read a little at a time while writes, flushes and compactions go on. It must end up
+     * listing exactly the model as it was now (ADR 0029, ADR 0033).
+     */
+    private void startLongScan(LsmEngine engine) throws IOException {
+        KvIterator it = engine.iterator();
+        it.seekToFirst();
+        openScans.add(new LongScan(it, new TreeMap<>(issued), new ArrayList<>()));
+    }
+
+    /** Reads a few more keys of a long scan; checks and closes it at its end. */
+    private void advanceLongScan(LongScan scan) throws IOException {
+        int steps = 1 + workload.nextInt(4);
+        for (int i = 0; i < steps && scan.iterator().isValid(); i++) {
+            scan.seen().add(scan.iterator().key() + "=" + scan.iterator().value());
+            scan.iterator().next();
+        }
+        if (!scan.iterator().isValid()) {
+            finishLongScan(scan);
+        }
+    }
+
+    /** Reads every long scan to its end and checks it. */
+    private void finishLongScans() {
+        try {
+            for (LongScan scan : List.copyOf(openScans)) {
+                for (; scan.iterator().isValid(); scan.iterator().next()) {
+                    scan.seen()
+                            .add(scan.iterator().key() + "=" + scan.iterator().value());
+                }
+                finishLongScan(scan);
+            }
+        } catch (IOException e) {
+            throw new CheckFailed("read failed on a disk that never fails reads: " + e);
+        }
+    }
+
+    private void finishLongScan(LongScan scan) {
+        scan.iterator().close();
+        openScans.remove(scan);
+        longScans++;
+        List<String> wanted = new ArrayList<>();
+        scan.model().forEach((k, v) -> wanted.add(k + "=" + v));
+        if (!scan.seen().equals(wanted)) {
+            throw new CheckFailed("a scan kept open across later writes returned " + scan.seen()
+                    + ", but when it began the model was " + wanted);
         }
     }
 
@@ -529,6 +689,12 @@ public final class EngineSimulation {
                 scans,
                 flushes,
                 crashesDuringFlush,
+                compactions,
+                crashesDuringCompaction,
+                droppedTombstones,
+                deepestLevel,
+                longScans,
+                stalledWrites,
                 tornTails,
                 corruptionDetectedIn,
                 trace.hash(),

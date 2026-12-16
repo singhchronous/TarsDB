@@ -12,8 +12,9 @@ import org.junit.jupiter.api.Test;
 /**
  * The engine's exit conditions (design 17.1). Milestone 1: a put-and-get store survives 10,000 simulated
  * crashes against the reference model. Milestone 2: the model test passes with flushes overlapping crashes.
+ * Milestone 3: it passes with compactions overlapping crashes, and planted bugs B10 to B12 are detected.
  * Plus the checks that make those claims mean something: the run is deterministic, it really does crash in
- * the middle of flushes, and the simulator catches the planted bugs of the log and the flush.
+ * the middle of flushes and compactions, and the simulator catches the planted bugs of the log and engine.
  */
 class EngineSimulationTest {
 
@@ -29,6 +30,12 @@ class EngineSimulationTest {
         long scans = 0;
         long flushes = 0;
         int crashesDuringFlush = 0;
+        long compactions = 0;
+        int crashesDuringCompaction = 0;
+        long droppedTombstones = 0;
+        int deepestLevel = 0;
+        long longScans = 0;
+        long stalledWrites = 0;
         int tornTails = 0;
         int logFlipsDetected = 0;
         int tableFlipsDetected = 0;
@@ -46,6 +53,12 @@ class EngineSimulationTest {
             scans += result.scans();
             flushes += result.flushes();
             crashesDuringFlush += result.crashesDuringFlush();
+            compactions += result.compactions();
+            crashesDuringCompaction += result.crashesDuringCompaction();
+            droppedTombstones += result.droppedTombstones();
+            deepestLevel = Math.max(deepestLevel, result.deepestLevel());
+            longScans += result.longScans();
+            stalledWrites += result.stalledWrites();
             tornTails += result.tornTails();
             logFlipsDetected +=
                     result.corruptionDetectedIn().filter(".wal"::equals).isPresent() ? 1 : 0;
@@ -54,7 +67,9 @@ class EngineSimulationTest {
         }
         System.out.printf(
                 "engine simulation: %d seeds, %d crashes, %d writes (%d acknowledged), %d reads and %d scans"
-                        + " checked, %d flushes (%d cut short by a crash), %d torn tails repaired, bit flips"
+                        + " checked (%d of the scans kept open across later writes), %d flushes (%d cut short by a"
+                        + " crash), %d compactions (%d cut short by a crash; %d tombstones dropped; deepest level"
+                        + " reached %d), %d writes held back by back-pressure, %d torn tails repaired, bit flips"
                         + " detected: %d in log segments, %d in SSTables%n",
                 seed,
                 crashes,
@@ -62,8 +77,14 @@ class EngineSimulationTest {
                 acknowledged,
                 reads,
                 scans,
+                longScans,
                 flushes,
                 crashesDuringFlush,
+                compactions,
+                crashesDuringCompaction,
+                droppedTombstones,
+                deepestLevel,
+                stalledWrites,
                 tornTails,
                 logFlipsDetected,
                 tableFlipsDetected);
@@ -72,6 +93,13 @@ class EngineSimulationTest {
         assertTrue(flushes > 1_000, "too few flushes: " + flushes);
         // Milestone 2's exit condition is about exactly this case (design 17.1).
         assertTrue(crashesDuringFlush > 500, "too few crashes during a flush: " + crashesDuringFlush);
+        // Milestone 3's: compactions overlapping crashes, reaching deep levels, dropping tombstones.
+        assertTrue(compactions > 1_000, "too few compactions: " + compactions);
+        assertTrue(crashesDuringCompaction > 500, "too few crashes during a compaction: " + crashesDuringCompaction);
+        assertTrue(droppedTombstones > 100, "too few tombstones dropped: " + droppedTombstones);
+        assertTrue(deepestLevel >= 4, "levels too shallow: deepest " + deepestLevel);
+        assertTrue(longScans > 500, "too few scans kept open: " + longScans);
+        assertTrue(stalledWrites > 100, "back-pressure barely used: " + stalledWrites);
         assertTrue(logFlipsDetected > 5, "too few log bit flips: " + logFlipsDetected);
         assertTrue(tableFlipsDetected > 5, "too few SSTable bit flips: " + tableFlipsDetected);
         assertTrue(acknowledged > writes / 2, "too few writes acknowledged: " + acknowledged + " of " + writes);
@@ -88,6 +116,11 @@ class EngineSimulationTest {
         assertNotEquals(
                 EngineSimulation.run(1, CRASHES_PER_SEED, PlantedBugs.none()).traceHash(),
                 EngineSimulation.run(2, CRASHES_PER_SEED, PlantedBugs.none()).traceHash());
+    }
+
+    @Test
+    void catchesPlantedBugB10CompactionDropsATombstoneAboveTheBottomLevel() {
+        assertCaught(PlantedBug.B10);
     }
 
     @Test

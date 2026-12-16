@@ -28,6 +28,9 @@ final class WalRecords {
     /** A decoded {@link #WRITE_BATCH} record. */
     record Decoded(long sequence, WriteBatch batch) {}
 
+    /** The largest record payload: one batch at its largest, with room for keys and framing. */
+    static final int MAX_PAYLOAD_BYTES = WriteBatch.MAX_VALUE_BYTES + (64 << 10);
+
     private WalRecords() {}
 
     static Bytes encode(long sequence, WriteBatch batch) {

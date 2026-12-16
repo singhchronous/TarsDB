@@ -4,6 +4,7 @@ import io.tarsdb.common.Bytes;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.OptionalLong;
 
 /**
@@ -15,7 +16,8 @@ import java.util.OptionalLong;
  *
  * <p><b>Order within a level.</b> Level 0 holds whole flushed memtables, whose key ranges overlap; a newer
  * file must be consulted first, so level 0 is kept newest first (higher file number first). Deeper levels
- * (from milestone 3) hold files with disjoint ranges, kept in key order for binary search.
+ * hold files with disjoint user-key ranges, kept in key order for binary search; {@link #apply} refuses an
+ * edit that would make two of them overlap, because a read consults only one file per deeper level.
  *
  * @param logNumber standalone mode: engine log segments below this are obsolete
  * @param nextFileNumber the next file number to hand out
@@ -97,6 +99,20 @@ record Version(List<List<FileMeta>> levels, long logNumber, long nextFileNumber,
         next.get(0).sort(NEWEST_FIRST);
         for (int level = 1; level < LEVELS; level++) {
             next.get(level).sort(BY_SMALLEST_KEY);
+            List<FileMeta> files = next.get(level);
+            for (int i = 1; i < files.size(); i++) {
+                // design 6.6: a deeper level is searched for the one file covering a key, so ranges must not
+                // share even one user key.
+                if (files.get(i - 1)
+                                .largest()
+                                .userKey()
+                                .compareTo(files.get(i).smallest().userKey())
+                        >= 0) {
+                    throw new IllegalArgumentException(
+                            "files " + files.get(i - 1).number() + " and "
+                                    + files.get(i).number() + " overlap in level " + level);
+                }
+            }
         }
         long log = forward("log number", logNumber, edit.logNumber());
         long nextFile = forward("next file number", nextFileNumber, edit.nextFileNumber());
@@ -124,6 +140,52 @@ record Version(List<List<FileMeta>> levels, long logNumber, long nextFileNumber,
                 OptionalLong.of(flushedSequence),
                 List.of(),
                 added);
+    }
+
+    /** Total size in bytes of the files in {@code level}. */
+    long levelBytes(int level) {
+        long total = 0;
+        for (FileMeta file : levels.get(level)) {
+            total += file.size();
+        }
+        return total;
+    }
+
+    /** The files of {@code level} whose user-key range shares a key with [{@code smallest}, {@code largest}]. */
+    List<FileMeta> overlapping(int level, Bytes smallest, Bytes largest) {
+        List<FileMeta> result = new ArrayList<>();
+        for (FileMeta file : levels.get(level)) {
+            if (file.largest().userKey().compareTo(smallest) >= 0
+                    && file.smallest().userKey().compareTo(largest) <= 0) {
+                result.add(file);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * The one file of a deeper level (1 and below) whose range covers {@code userKey}: a binary search, since
+     * those levels hold disjoint ranges in key order (design 6.6).
+     */
+    Optional<FileMeta> fileCovering(int level, Bytes userKey) {
+        if (level == 0) {
+            throw new IllegalArgumentException("level 0 ranges overlap; search every file instead");
+        }
+        List<FileMeta> files = levels.get(level);
+        int low = 0;
+        int high = files.size() - 1;
+        while (low <= high) {
+            int middle = (low + high) >>> 1;
+            FileMeta file = files.get(middle);
+            if (file.largest().userKey().compareTo(userKey) < 0) {
+                low = middle + 1;
+            } else if (file.smallest().userKey().compareTo(userKey) > 0) {
+                high = middle - 1;
+            } else {
+                return Optional.of(file);
+            }
+        }
+        return Optional.empty();
     }
 
     /** True if {@code userKey} lies within the file's key range. */

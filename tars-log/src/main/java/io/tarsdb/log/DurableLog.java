@@ -92,6 +92,7 @@ public final class DurableLog {
     private long appended; // ticket of the last append
     private long durable; // every ticket up to here is on disk
     private boolean flushing;
+    private long bytesAppended; // headers and frames, since open
     private boolean failed;
     private Listener listener = NO_LISTENER;
 
@@ -278,6 +279,7 @@ public final class DurableLog {
         }
         chain = LogFormat.writeFrame(openRecords, chain, record.type(), payload);
         segmentSize += frameBytes;
+        bytesAppended += frameBytes;
         appended++;
         flushIfIdle();
         return appended;
@@ -291,6 +293,16 @@ public final class DurableLog {
     /** Every ticket up to this one is durable. */
     public long lastDurable() {
         return durable;
+    }
+
+    /** Bytes of segment headers and record frames appended since open: what the log adds to the disk. */
+    public long bytesAppended() {
+        return bytesAppended;
+    }
+
+    /** True while a flush task is running; {@link #close} is valid only when this is false. */
+    public boolean flushInFlight() {
+        return flushing;
     }
 
     /** True once a flush has failed; the log then accepts no more appends. */
@@ -354,6 +366,7 @@ public final class DurableLog {
         steps.add(new Step.StartSegment(next, header));
         segmentId = next;
         segmentSize = LogFormat.HEADER_BYTES;
+        bytesAppended += LogFormat.HEADER_BYTES;
         chain = LogFormat.chainSeed(header);
     }
 

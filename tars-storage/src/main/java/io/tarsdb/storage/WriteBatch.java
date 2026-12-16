@@ -71,6 +71,18 @@ public final class WriteBatch {
         return ops;
     }
 
+    /** Bytes of keys and values in the batch: the user's data, against which write amplification is measured. */
+    public long userBytes() {
+        long total = 0;
+        for (Op op : ops) {
+            total += switch (op) {
+                case Put put -> put.key().length() + put.value().length();
+                case Delete delete -> delete.key().length();
+            };
+        }
+        return total;
+    }
+
     public int size() {
         return ops.size();
     }

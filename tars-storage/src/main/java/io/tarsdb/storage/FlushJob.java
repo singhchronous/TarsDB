@@ -108,17 +108,8 @@ final class FlushJob {
                     List.of(),
                     List.of(new VersionEdit.AddedFile(0, meta)));
             Version version = input.base().apply(edit);
-            Manifest.Writer manifest = input.manifest();
-            if (input.newManifest().isPresent()) {
-                manifest =
-                        Manifest.create(storage, directory, input.newManifest().getAsLong(), version);
-                Manifest.Writer old = input.manifest();
-                old.close();
-                storage.delete(directory + "/" + FileNames.manifest(old.number()));
-                storage.syncDirectory(directory);
-            } else {
-                manifest.append(edit);
-            }
+            Manifest.Writer manifest =
+                    Manifest.commit(storage, directory, input.manifest(), input.newManifest(), edit, version);
 
             if (b12) {
                 // B12: the manifest already names the file, and only now is the file made durable. A crash
