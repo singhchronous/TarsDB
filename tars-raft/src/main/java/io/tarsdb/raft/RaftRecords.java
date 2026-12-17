@@ -18,8 +18,8 @@ import java.util.List;
  *   HARD_STATE  term (8 bytes), voted-for (4 bytes), commit index (8 bytes)
  * </pre>
  *
- * <p>Integers are little-endian. The command's first byte will say what kind of command it is, once the
- * state machine defines commands (milestone 5); an empty command is a leader's no-op (ADR 0037).
+ * <p>Integers are little-endian. The command's first byte says what kind of command it is; an empty command
+ * is a leader's no-op (ADR 0037). The commands themselves belong to the node's state machine.
  */
 public final class RaftRecords {
 
@@ -38,6 +38,16 @@ public final class RaftRecords {
         ByteWriter out = new ByteWriter(16 + entry.command().length());
         out.writeFixed64(entry.term()).writeFixed64(entry.index()).writeBytes(entry.command());
         return new LogRecord(ENTRY, out.toBytes());
+    }
+
+    /** The index of the entry an {@link #ENTRY} record holds, without decoding its command. */
+    public static long entryIndex(LogRecord record) {
+        if (record.type() != ENTRY) {
+            throw new IllegalArgumentException("not an entry record: type " + record.type());
+        }
+        ByteReader in = new ByteReader(record.payload().toByteArray());
+        in.readFixed64();
+        return in.readFixed64();
     }
 
     public static LogRecord hardState(HardState state) {

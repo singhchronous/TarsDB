@@ -50,8 +50,10 @@ import java.util.TreeMap;
  * compaction, runs at a time, flushes first (ADR 0028, ADR 0034); it touches only its new files and the
  * manifest, and its result is installed on the event loop. Deleting replaced files is a separate small task.
  *
- * <p>Under Raft (milestone 5, ADR 0007) the engine's log is switched off, because the Raft log already holds
- * every command (design 6.4).
+ * <p><b>Under Raft</b> (ADR 0007) the engine's log is switched off ({@link Options#writeAheadLog}), because
+ * the Raft log already holds every command (design 6.4). A write is then durable only once its memtable is
+ * flushed, the listener hears of it at that point, and open recovers exactly the flushed writes: the node
+ * re-applies Raft entries after {@link #flushedSequence()}.
  */
 public final class LsmEngine implements KvEngine {
 
@@ -80,6 +82,7 @@ public final class LsmEngine implements KvEngine {
      * @param tableCacheFiles most SSTables kept open (design 6.6)
      * @param manifestBytes size past which the next job starts a new manifest (ADR 0028)
      * @param compaction levels, compaction triggers and back-pressure thresholds (design 6.7, 6.11)
+     * @param writeAheadLog false under Raft: no engine log; writes are durable once flushed (design 6.4)
      */
     public record Options(
             String directory,
@@ -89,7 +92,8 @@ public final class LsmEngine implements KvEngine {
             long blockCacheBytes,
             int tableCacheFiles,
             long manifestBytes,
-            CompactionOptions compaction) {
+            CompactionOptions compaction,
+            boolean writeAheadLog) {
 
         public Options {
             if (directory.isEmpty() || directory.startsWith("/")) {
@@ -107,7 +111,29 @@ public final class LsmEngine implements KvEngine {
         /** Production defaults (design 6.3, 6.5, 6.6, 6.7; ADR 0028). */
         public static Options defaults() {
             return new Options(
-                    "engine", 64L << 20, 16L << 20, 4 << 10, 64L << 20, 500, 4L << 20, CompactionOptions.defaults());
+                    "engine",
+                    64L << 20,
+                    16L << 20,
+                    4 << 10,
+                    64L << 20,
+                    500,
+                    4L << 20,
+                    CompactionOptions.defaults(),
+                    true);
+        }
+
+        /** The same options with the engine's own log switched off, as under Raft (design 6.4). */
+        public Options withoutWriteAheadLog() {
+            return new Options(
+                    directory,
+                    logSegmentBytes,
+                    memtableBytes,
+                    blockBytes,
+                    blockCacheBytes,
+                    tableCacheFiles,
+                    manifestBytes,
+                    compaction,
+                    false);
         }
     }
 
@@ -173,7 +199,7 @@ public final class LsmEngine implements KvEngine {
 
     /** What {@link #open} rebuilt, handed to the constructor. */
     private record Recovered(
-            DurableLog log,
+            Optional<DurableLog> log,
             Memtable memtable,
             Version version,
             Manifest.Writer manifest,
@@ -184,7 +210,7 @@ public final class LsmEngine implements KvEngine {
     private final TaskRunner background;
     private final Options options;
     private final Storage.Lock lock;
-    private final DurableLog log;
+    private final Optional<DurableLog> log; // empty under Raft (design 6.4)
     private final FlushJob flushJob;
     private final CompactionJob compactionJob;
     private final CompactionPicker picker;
@@ -318,21 +344,34 @@ public final class LsmEngine implements KvEngine {
                 storage.syncDirectory(directory);
             }
 
-            // 4. Replay the log from the recorded log number into a fresh memtable.
+            // 4. Replay the log from the recorded log number into a fresh memtable. Without a log (under Raft)
+            // the engine holds exactly what was flushed.
             Memtable memtable = new TreeMemtable();
             long[] last = {version.flushedSequence()};
-            LogOptions logOptions = new LogOptions(
-                    directory, FileNames.LOG_SUFFIX, options.logSegmentBytes(), WalRecords.MAX_PAYLOAD_BYTES);
-            DurableLog log = DurableLog.open(storage, background, logOptions, bugs, version.logNumber(), record -> {
-                WalRecords.Decoded decoded = decode(record);
-                // Segments from the log number on hold only writes newer than the flushed sequence: the
-                // segment boundary was drawn when the flushed memtable was frozen.
-                if (decoded.sequence() <= last[0] || decoded.sequence() > InternalKey.MAX_SEQUENCE) {
-                    throw new CorruptionException("log sequence " + decoded.sequence() + " does not follow " + last[0]);
+            Optional<DurableLog> log = Optional.empty();
+            if (options.writeAheadLog()) {
+                LogOptions logOptions = new LogOptions(
+                        directory, FileNames.LOG_SUFFIX, options.logSegmentBytes(), WalRecords.MAX_PAYLOAD_BYTES);
+                log = Optional.of(DurableLog.open(
+                        storage, background, logOptions, bugs, version.logNumber(), record -> {
+                            WalRecords.Decoded decoded = decode(record);
+                            // Segments from the log number on hold only writes newer than the flushed sequence:
+                            // the segment boundary was drawn when the flushed memtable was frozen.
+                            if (decoded.sequence() <= last[0] || decoded.sequence() > InternalKey.MAX_SEQUENCE) {
+                                throw new CorruptionException(
+                                        "log sequence " + decoded.sequence() + " does not follow " + last[0]);
+                            }
+                            memtable.apply(decoded.batch(), decoded.sequence());
+                            last[0] = decoded.sequence();
+                        }));
+            } else {
+                for (String name : storage.list(directory)) {
+                    if (name.endsWith(FileNames.LOG_SUFFIX)) {
+                        // Writes in it would be lost silently: this engine ran standalone before.
+                        throw new CorruptionException(directory + "/" + name + " exists, but the engine log is off");
+                    }
                 }
-                memtable.apply(decoded.batch(), decoded.sequence());
-                last[0] = decoded.sequence();
-            });
+            }
 
             LsmEngine engine = new LsmEngine(
                     storage,
@@ -341,7 +380,7 @@ public final class LsmEngine implements KvEngine {
                     bugs,
                     lock,
                     new Recovered(log, memtable, version, manifest, last[0], notes));
-            log.setListener(engine.new LogListener());
+            log.ifPresent(l -> l.setListener(engine.new LogListener()));
             engine.maybeStartJob(); // a level may already be over its limit
             return engine;
         } catch (IOException | RuntimeException e) {
@@ -393,11 +432,13 @@ public final class LsmEngine implements KvEngine {
             throw new IllegalArgumentException("sequence " + sequence + " must follow " + lastSequence);
         }
         // Write-ahead: the log first, then the memtable (design 4.3).
-        long ticket = log.append(new LogRecord(WalRecords.WRITE_BATCH, WalRecords.encode(sequence, batch)));
+        if (log.isPresent()) {
+            long ticket = log.get().append(new LogRecord(WalRecords.WRITE_BATCH, WalRecords.encode(sequence, batch)));
+            notYetDurable.addLast(new PendingWrite(ticket, sequence));
+        }
         active.apply(batch, sequence);
         lastSequence = sequence;
         userBytesWritten += batch.userBytes();
-        notYetDurable.addLast(new PendingWrite(ticket, sequence));
         if (active.approximateBytes() >= options.memtableBytes()) {
             freeze();
         }
@@ -405,7 +446,8 @@ public final class LsmEngine implements KvEngine {
 
     /** Makes the active memtable read-only, starts a new one, and schedules the flush (design 6.3). */
     private void freeze() {
-        long logNumber = log.startNewSegment(); // every write in the frozen memtable is in older segments
+        // every write in the frozen memtable is in older segments
+        long logNumber = log.isPresent() ? log.get().startNewSegment() : version.logNumber();
         frozen.addFirst(new Frozen(active, lastSequence, logNumber));
         active = new TreeMemtable();
         maybeStartJob();
@@ -515,7 +557,13 @@ public final class LsmEngine implements KvEngine {
                 flushes++;
                 flushBytesWritten += result.file().size();
                 // Step 5 of the ordering rule: the SSTable is recorded, so the old segments may go.
-                log.dropSegmentsBefore(version.logNumber());
+                if (log.isPresent()) {
+                    log.get().dropSegmentsBefore(version.logNumber());
+                } else if (version.flushedSequence() > durableSequence) {
+                    // Without a log, a write is durable once it is in an SSTable (design 6.4).
+                    durableSequence = version.flushedSequence();
+                    listener.onDurable(durableSequence);
+                }
                 maybeStartJob();
                 reportStall();
             }
@@ -689,9 +737,9 @@ public final class LsmEngine implements KvEngine {
         return durableSequence;
     }
 
-    /** What the log found and repaired at open. */
-    public DurableLog.Recovery recovery() {
-        return log.recovery();
+    /** What the log found and repaired at open; empty if the engine runs without its log. */
+    public Optional<DurableLog.Recovery> recovery() {
+        return log.map(DurableLog::recovery);
     }
 
     /** What else open did: orphans deleted, a torn manifest edit ignored. */
@@ -706,7 +754,7 @@ public final class LsmEngine implements KvEngine {
                 compactions,
                 trivialMoves,
                 userBytesWritten,
-                log.bytesAppended(),
+                log.map(DurableLog::bytesAppended).orElse(0L),
                 flushBytesWritten,
                 compactionBytesRead,
                 compactionBytesWritten,
@@ -721,7 +769,7 @@ public final class LsmEngine implements KvEngine {
 
     /** True while a log flush, a flush, a compaction or a file deletion runs in the background. */
     public boolean backgroundBusy() {
-        return jobRunning || deleting || log.flushInFlight();
+        return jobRunning || deleting || log.map(DurableLog::flushInFlight).orElse(false);
     }
 
     /** True while a memtable flush is the running job. */
@@ -781,7 +829,9 @@ public final class LsmEngine implements KvEngine {
         if (backgroundBusy()) {
             throw new IllegalStateException("close while background work is in flight");
         }
-        log.close();
+        if (log.isPresent()) {
+            log.get().close();
+        }
         manifest.close();
         tables.close();
         lock.close();

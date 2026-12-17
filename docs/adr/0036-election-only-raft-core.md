@@ -1,6 +1,6 @@
 # 0036. Milestone 4's Raft core: elections and heartbeats, with PreVote's term rules spelled out
 
-- **Status:** accepted
+- **Status:** accepted; its rule that followers refuse entries is replaced by [0045](0045-readindex-in-milestone-5.md)
 - **Date:** 2026-12-17
 - **Design section:** 5.6, 8.3, 8.4, 8.7
 

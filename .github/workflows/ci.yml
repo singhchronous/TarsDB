@@ -4,8 +4,8 @@
 #   1. compile with all warnings treated as errors   (maven-compiler-plugin, -Werror)
 #   2. code formatting and static checks              (spotless:check, enforcer)
 #   3. unit, property-based and architecture tests    (surefire: JUnit 5, jqwik, ArchUnit)
-# The engine simulator (500 seeds), cluster simulator (2,000 seeds + determinism check) and the
-# planted-bug suite are added by the milestones that build them.
+# The engine simulator (500 seeds), cluster simulator (2,000 seeds with clients, linearizability check and
+# determinism check) and the planted-bug suite run inside `mvn verify`, added by the milestones that built them.
 name: ci
 
 on:

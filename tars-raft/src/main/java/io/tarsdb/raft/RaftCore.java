@@ -12,18 +12,28 @@ import io.tarsdb.raft.Message.RequestVoteReply;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.TreeMap;
 import java.util.TreeSet;
 
 /**
  * The Raft core as a pure state machine (design 5.6, ADR 0003): it takes one input at a time and says what
  * the node must do, but performs no I/O itself. The same code runs in the simulator and in a real node.
  *
- * <p>Milestone 4 covers elections: PreVote, voting, CheckQuorum, and heartbeats. A new leader appends its
- * no-op entry to its own log, but entries are replicated only from milestone 5 (ADR 0036).
+ * <p>It covers elections with PreVote (design 8.4), log replication (8.5), the commit rule (8.6),
+ * CheckQuorum (8.7) and ReadIndex (9.3).
  *
- * <p>Usage: call {@link #step} for each tick and each message; then {@link #takeReady} and do what it says.
+ * <p>Usage: call {@link #step} for each input; then {@link #takeReady} and do what it says, in order:
+ * append {@code toPersist}, send {@code sendNow}, send {@code sendAfterSync} once everything appended so
+ * far is durable, apply {@code committed}, then answer {@code readsReady}. Report durability back with
+ * {@link Input.LogSynced}.
  */
 public final class RaftCore {
+
+    /** design 8.10: past this many uncommitted command bytes, the leader refuses new proposals (BUSY). */
+    public static final long MAX_UNCOMMITTED_BYTES = 64L << 20;
+
+    /** A read waiting for its heartbeat round (design 9.3, steps 2 to 4). */
+    private record PendingRead(long readId, long readIndex, long context) {}
 
     private final int id;
     private final List<Integer> peers; // every other member, ascending
@@ -35,30 +45,43 @@ public final class RaftCore {
     // Durable (design 8.1): changes are written as records before anyone is told.
     private long term;
     private int votedFor; // 0: no one
-    private long commitIndex;
     private final List<Entry> log;
+    private final List<Long> prefixHashes; // prefixHashes[i]: a hash of entries 1 to i + 1, see prefixHash()
 
-    // Volatile.
+    // Volatile, every node.
+    private long commitIndex; // highest entry known committed; never moves backward (design 8.5, step 7)
+    private long durableIndex; // the log up to here is on this node's disk
+    private long appliedIndex; // highest entry handed out in Ready.committed
     private Role role = Role.FOLLOWER;
     private int leaderId; // 0: unknown
     private int electionElapsed; // ticks since the election timer was last reset
     private int electionTimeout; // this timer's random timeout
     private int leaderContactElapsed; // ticks since this node last heard from a valid leader
     private final TreeSet<Integer> votes = new TreeSet<>(); // granted (pre-)votes, self included
-    private int heartbeatElapsed; // leader: ticks since the last heartbeat
-    private int quorumElapsed; // leader: ticks since the last CheckQuorum
-    private final TreeSet<Integer> heardFrom = new TreeSet<>(); // leader: peers that replied since then
+
+    // Volatile, leader (design 8.5, 8.7, 9.3).
+    private final TreeMap<Integer, Long> nextIndex = new TreeMap<>();
+    private final TreeMap<Integer, Long> matchIndex = new TreeMap<>();
+    private int heartbeatElapsed; // ticks since the last heartbeat
+    private int quorumElapsed; // ticks since the last CheckQuorum
+    private final TreeSet<Integer> heardFrom = new TreeSet<>(); // peers that replied since then
+    private long readContext; // the newest heartbeat round sent; never reset, so old echoes stay old
+    private final TreeMap<Integer, Long> echoedContext = new TreeMap<>(); // newest round each peer echoed
+    private final List<Long> readsWaitingForTerm = new ArrayList<>(); // design 9.3, step 1
+    private final List<PendingRead> pendingReads = new ArrayList<>(); // in arrival order
 
     // The next Ready.
     private boolean hardStateChanged; // one HARD_STATE record per Ready carries the latest values
     private final List<LogRecord> toPersist = new ArrayList<>();
     private final List<Outbound> sendAfterSync = new ArrayList<>();
     private final List<Outbound> sendNow = new ArrayList<>();
+    private final List<ReadGrant> readsReady = new ArrayList<>();
 
     /**
      * @param id this node's id
      * @param members every member's id, this node included (fixed membership, ADR 0015)
-     * @param recovered what this node's log said at startup
+     * @param recovered what this node's log said at startup; all of it is durable
+     * @param appliedIndex the last entry the state machine holds (the engine's sequence, design 11.4)
      * @param random this node's own random stream, for election timeouts
      */
     public RaftCore(
@@ -66,6 +89,7 @@ public final class RaftCore {
             List<Integer> members,
             RaftOptions options,
             RaftRecords.Recovered recovered,
+            long appliedIndex,
             RandomSource random,
             PlantedBugs bugs) {
         if (!members.contains(id)) {
@@ -82,8 +106,20 @@ public final class RaftCore {
         this.bugs = bugs;
         this.term = recovered.hardState().term();
         this.votedFor = recovered.hardState().votedFor();
-        this.commitIndex = recovered.hardState().commitIndex();
-        this.log = new ArrayList<>(recovered.entries());
+        this.log = new ArrayList<>();
+        this.prefixHashes = new ArrayList<>();
+        for (Entry entry : recovered.entries()) {
+            append(entry);
+        }
+        this.durableIndex = lastIndex();
+        if (appliedIndex > lastIndex()) {
+            // Only entries durable in this log are applied, and committed entries are never removed.
+            throw new IllegalStateException(
+                    "the state machine is at index " + appliedIndex + ", but the Raft log ends at " + lastIndex());
+        }
+        this.appliedIndex = appliedIndex;
+        // Anything applied was committed; the recorded commit index may lag (ADR 0040).
+        this.commitIndex = Math.min(Math.max(recovered.hardState().commitIndex(), appliedIndex), lastIndex());
         // A node that has just started has heard from no leader: it may grant pre-votes at once.
         this.leaderContactElapsed = options.electionTicksMin();
         resetElectionTimer();
@@ -96,6 +132,9 @@ public final class RaftCore {
         switch (input) {
             case Input.Tick _ -> tick();
             case Input.Receive receive -> receive(receive.from(), receive.message());
+            case Input.Propose propose -> propose(propose.command());
+            case Input.LogSynced synced -> logSynced(synced.index());
+            case Input.ReadRequest read -> readRequest(read.readId());
         }
     }
 
@@ -106,10 +145,20 @@ public final class RaftCore {
             toPersist.addFirst(RaftRecords.hardState(hardState()));
             hardStateChanged = false;
         }
-        Ready ready = new Ready(toPersist, sendAfterSync, sendNow);
+        // Apply only what is committed and on this node's own disk, so the state machine never runs ahead
+        // of a log that a crash could shorten (ADR 0040).
+        List<Entry> committed = new ArrayList<>();
+        long applyTo = Math.min(commitIndex, durableIndex);
+        while (appliedIndex < applyTo) {
+            appliedIndex++;
+            committed.add(entryAt(appliedIndex));
+        }
+        releaseReads();
+        Ready ready = new Ready(toPersist, sendAfterSync, sendNow, committed, readsReady);
         toPersist.clear();
         sendAfterSync.clear();
         sendNow.clear();
+        readsReady.clear();
         return ready;
     }
 
@@ -117,7 +166,7 @@ public final class RaftCore {
         if (role == Role.LEADER) {
             heartbeatElapsed++;
             if (heartbeatElapsed >= options.heartbeatTicks()) {
-                broadcastHeartbeat();
+                broadcastAppend();
             }
             quorumElapsed++;
             if (quorumElapsed >= options.electionTicksMin()) {
@@ -150,6 +199,24 @@ public final class RaftCore {
             case AppendEntries append -> onAppendEntries(from, append);
             case AppendEntriesReply reply -> onAppendEntriesReply(from, reply);
         }
+    }
+
+    /** design 5.8, steps 3 and 4: the leader appends a command and sends it to every follower. */
+    private void propose(Bytes command) {
+        if (role != Role.LEADER) {
+            throw new IllegalStateException("only a leader takes proposals; node " + id + " is " + role);
+        }
+        appendAndPersist(new Entry(term, lastIndex() + 1, command));
+        for (int peer : peers) {
+            sendAppend(peer);
+        }
+        advanceCommit(); // a single-member cluster commits on its own durability
+    }
+
+    private void logSynced(long index) {
+        // The node never reports past the log as it now stands, but a truncation may have happened since.
+        durableIndex = Math.max(durableIndex, Math.min(index, lastIndex()));
+        advanceCommit(); // design 5.8, step 6: the leader counts itself once its own copy is durable
     }
 
     // ---- Elections (design 8.4) ----
@@ -241,23 +308,32 @@ public final class RaftCore {
      * terms, the longer log wins. This is what guarantees a new leader holds every committed entry.
      */
     private boolean isUpToDate(long candidateLastIndex, long candidateLastTerm) {
+        if (bugs.isOn(PlantedBug.B5)) {
+            return true; // B5: any log will do, so a candidate missing committed entries can win
+        }
         if (candidateLastTerm != lastTerm()) {
             return candidateLastTerm > lastTerm();
         }
         return candidateLastIndex >= lastIndex();
     }
 
-    /** Step 3: on winning, append a no-op in the new term and assert leadership at once. */
+    /** Step 3: on winning, append a no-op in the new term and send it at once. */
     private void becomeLeader() {
         role = Role.LEADER;
         leaderId = id;
         heardFrom.clear();
         quorumElapsed = 0;
-        // design 8.4: a leader may commit only entries of its own term, so it starts with one
-        Entry noop = new Entry(term, lastIndex() + 1, Bytes.EMPTY);
-        log.add(noop);
-        toPersist.add(RaftRecords.entry(noop));
-        broadcastHeartbeat();
+        nextIndex.clear();
+        matchIndex.clear();
+        echoedContext.clear();
+        for (int peer : peers) {
+            nextIndex.put(peer, lastIndex() + 1);
+            matchIndex.put(peer, 0L);
+        }
+        // design 8.4, 8.6: a leader may commit only entries of its own term, so it starts with one
+        appendAndPersist(new Entry(term, lastIndex() + 1, Bytes.EMPTY));
+        broadcastAppend();
+        advanceCommit();
     }
 
     private void becomeFollower(long newTerm, int leader) {
@@ -268,6 +344,9 @@ public final class RaftCore {
         }
         role = Role.FOLLOWER;
         leaderId = leader;
+        // Reads waiting on this node's leadership can no longer be answered here; the node tells clients.
+        readsWaitingForTerm.clear();
+        pendingReads.clear();
         resetElectionTimer();
     }
 
@@ -281,22 +360,103 @@ public final class RaftCore {
         }
     }
 
-    // ---- Heartbeats and CheckQuorum (design 8.5, 8.7) ----
+    // ---- Replication: the leader's side (design 8.5, 8.6) ----
 
-    /**
-     * Until replication (milestone 5) a heartbeat claims nothing about the log: it points before the first
-     * entry, which every log matches (ADR 0036).
-     */
-    private void broadcastHeartbeat() {
+    /** A heartbeat to every follower; to a follower that is behind, it carries entries (design 8.9). */
+    private void broadcastAppend() {
         heartbeatElapsed = 0;
         for (int peer : peers) {
-            sendNow.add(new Outbound(peer, new AppendEntries(term, id, 0, 0, List.of(), 0, 0)));
+            sendAppend(peer);
         }
     }
 
+    /**
+     * Sends {@code peer} the entries from its next index, up to {@link RaftOptions#maxBatchBytes}, with the index and
+     * term of the entry before them. A lost message is simply sent again at the next heartbeat (ADR 0040).
+     */
+    private static final int ENTRY_HEADER_BYTES = 16; // term and index, 8 bytes each
+
+    private void sendAppend(int peer) {
+        long next = nextIndex.get(peer);
+        long prev = next - 1;
+        List<Entry> entries = new ArrayList<>();
+        long bytes = 0;
+        for (long i = next; i <= lastIndex(); i++) {
+            Entry entry = entryAt(i);
+            // Each entry costs its term and index too, so empty no-ops still fill a batch (ADR 0040).
+            long size = ENTRY_HEADER_BYTES + entry.command().length();
+            if (!entries.isEmpty() && bytes + size > options.maxBatchBytes()) {
+                break;
+            }
+            entries.add(entry);
+            bytes += size;
+        }
+        sendNow.add(
+                new Outbound(peer, new AppendEntries(term, id, prev, termAt(prev), entries, commitIndex, readContext)));
+    }
+
+    private void onAppendEntriesReply(int from, AppendEntriesReply reply) {
+        if (role != Role.LEADER || reply.term() != term) {
+            return; // a reply to an earlier term; a higher term was handled in receive()
+        }
+        heardFrom.add(from);
+        // design 9.3, step 4: any answer in this term shows the follower still knows this node as leader
+        echoedContext.merge(from, reply.readContext(), Math::max);
+        if (reply.success()) {
+            // Replies can arrive out of order: keep the larger match (design 8.5).
+            long match = Math.max(matchIndex.get(from), reply.matchIndex());
+            matchIndex.put(from, match);
+            nextIndex.put(from, match + 1);
+            advanceCommit();
+        } else {
+            long next = reply.conflictIndex();
+            if (reply.conflictTerm() > 0) {
+                long lastOfTerm = lastIndexOfTerm(reply.conflictTerm());
+                if (lastOfTerm > 0) {
+                    next = lastOfTerm + 1; // skip a whole term per round trip (design 8.5)
+                }
+            }
+            // A late rejection must not move the leader back past what the follower is known to hold.
+            next = Math.max(next, matchIndex.get(from) + 1);
+            nextIndex.put(from, Math.max(1, Math.min(next, lastIndex() + 1)));
+        }
+        if (!reply.success() || nextIndex.get(from) <= lastIndex()) {
+            sendAppend(from);
+        }
+    }
+
+    /**
+     * design 8.6: commit index N once a majority holds it durably and the entry at N is of this leader's
+     * term. Earlier entries are then committed too, by log matching.
+     */
+    private void advanceCommit() {
+        if (role != Role.LEADER) {
+            return;
+        }
+        for (long n = lastIndex(); n > commitIndex; n--) {
+            if (termAt(n) != term && !bugs.isOn(PlantedBug.B2)) {
+                // B2 skips this: an old-term entry on a majority can still be overwritten (Figure 8).
+                break; // terms only fall going back, so no earlier entry is of this term either
+            }
+            int copies = durableIndex >= n ? 1 : 0;
+            for (long match : matchIndex.values()) {
+                if (match >= n) {
+                    copies++;
+                }
+            }
+            if (copies >= quorum) {
+                commitIndex = n;
+                startReadsWaitingForTerm();
+                return;
+            }
+        }
+    }
+
+    // ---- Replication: the follower's side (design 8.5) ----
+
     private void onAppendEntries(int from, AppendEntries append) {
         if (append.term() < term) {
-            // design 8.3, rule 2: tell the old leader it is out of date
+            // design 8.5, step 1, and 8.3, rule 2: tell the old leader it is out of date
             sendNow.add(new Outbound(from, new AppendEntriesReply(term, false, 0, 0, 0, append.readContext())));
             return;
         }
@@ -308,27 +468,197 @@ public final class RaftCore {
         if (role != Role.FOLLOWER || leaderId != append.leaderId()) {
             becomeFollower(term, append.leaderId());
         }
+        // Step 2: this is a valid leader.
         resetElectionTimer();
         leaderContactElapsed = 0;
-        if (!append.entries().isEmpty() || append.prevLogIndex() != 0) {
-            throw new IllegalStateException("log replication arrives in milestone 5 (ADR 0036)");
+
+        long prev = append.prevLogIndex();
+        if (prev > lastIndex()) {
+            // Step 3: no entry there; ask for what comes after this log's end.
+            reject(from, append, lastIndex() + 1, 0);
+            return;
         }
-        sendNow.add(new Outbound(from, new AppendEntriesReply(term, true, 0, 0, 0, append.readContext())));
+        if (termAt(prev) != append.prevLogTerm()) {
+            // Step 4: a different entry there; report its term and where that term starts.
+            long conflictTerm = termAt(prev);
+            long first = prev;
+            while (first > 1 && termAt(first - 1) == conflictTerm) {
+                first--;
+            }
+            reject(from, append, first, conflictTerm);
+            return;
+        }
+        // Step 5: delete only at a real conflict, then append what is missing. A late, shorter request
+        // must not cut off newer entries that are already correct.
+        long lastNew = prev + append.entries().size();
+        for (Entry entry : append.entries()) {
+            if (entry.index() <= lastIndex()) {
+                if (termAt(entry.index()) == entry.term()) {
+                    continue;
+                }
+                truncateFrom(entry.index());
+            }
+            appendAndPersist(entry);
+        }
+        if (bugs.isOn(PlantedBug.B3) && lastIndex() > lastNew) {
+            truncateFrom(lastNew + 1); // B3: trusts the request's length, so an old one deletes newer entries
+        }
+        // Step 6: success, sent only once everything appended so far is durable.
+        Outbound reply = new Outbound(from, new AppendEntriesReply(term, true, lastNew, 0, 0, append.readContext()));
+        if (bugs.isOn(PlantedBug.B4)) {
+            sendNow.add(reply); // B4: claims entries the disk may not hold yet
+        } else {
+            sendAfterSync.add(reply); // design 5.6
+        }
+        // Step 7: commit up to what the leader has committed, as far as this request vouches for.
+        if (append.leaderCommit() > commitIndex) {
+            commitIndex = Math.max(commitIndex, Math.min(append.leaderCommit(), lastNew));
+        }
     }
 
-    private void onAppendEntriesReply(int from, AppendEntriesReply reply) {
-        if (role == Role.LEADER && reply.term() == term) {
-            heardFrom.add(from);
-        }
+    private void reject(int to, AppendEntries append, long conflictIndex, long conflictTerm) {
+        sendNow.add(new Outbound(
+                to, new AppendEntriesReply(term, false, 0, conflictIndex, conflictTerm, append.readContext())));
     }
 
-    /** design 8.7: a leader that has not heard from a majority in an election timeout steps down. */
+    // ---- CheckQuorum (design 8.7) ----
+
+    /** A leader that has not heard from a majority in an election timeout steps down. */
     private void checkQuorum() {
         quorumElapsed = 0;
         if (heardFrom.size() + 1 < quorum) {
             becomeFollower(term, 0);
         }
         heardFrom.clear();
+    }
+
+    // ---- ReadIndex (design 9.3; built in milestone 5, ADR 0045) ----
+
+    private void readRequest(long readId) {
+        if (role != Role.LEADER) {
+            throw new IllegalStateException("only a leader serves reads; node " + id + " is " + role);
+        }
+        if (!committedInThisTerm()) {
+            readsWaitingForTerm.add(readId); // step 1: the no-op is not committed yet
+            return;
+        }
+        startRead(readId);
+    }
+
+    /** Step 1: until it has committed an entry of its own term, a leader's commit index may lag reality. */
+    private boolean committedInThisTerm() {
+        return commitIndex > 0 && termAt(commitIndex) == term;
+    }
+
+    private void startReadsWaitingForTerm() {
+        if (!readsWaitingForTerm.isEmpty() && committedInThisTerm()) {
+            List<Long> waiting = List.copyOf(readsWaitingForTerm);
+            readsWaitingForTerm.clear();
+            for (long readId : waiting) {
+                startRead(readId);
+            }
+        }
+    }
+
+    /**
+     * Steps 2 and 3: note the commit index as the read index, and join the next heartbeat round. One round
+     * is in flight at a time; reads arriving meanwhile share the round after it.
+     */
+    private void startRead(long readId) {
+        boolean roundInFlight = pendingReads.stream().anyMatch(r -> r.context() == readContext);
+        pendingReads.add(new PendingRead(readId, commitIndex, readContext + 1));
+        if (!roundInFlight) {
+            startReadRound();
+        }
+    }
+
+    private void startReadRound() {
+        readContext++;
+        broadcastAppend();
+    }
+
+    /**
+     * Steps 4 and 5: a read is ready once a majority (this node included) has echoed its round, and its read
+     * index is applied. Called as the Ready is taken, after this Ready's entries are handed out for applying.
+     */
+    private void releaseReads() {
+        if (role != Role.LEADER || pendingReads.isEmpty()) {
+            return;
+        }
+        long confirmed = confirmedContext();
+        List<PendingRead> still = new ArrayList<>();
+        for (PendingRead read : pendingReads) {
+            if (read.context() <= confirmed && read.readIndex() <= appliedIndex) {
+                readsReady.add(new ReadGrant(read.readId()));
+            } else {
+                still.add(read);
+            }
+        }
+        pendingReads.clear();
+        pendingReads.addAll(still);
+        // Reads that joined after the confirmed round need a round of their own.
+        if (confirmed >= readContext && pendingReads.stream().anyMatch(r -> r.context() > readContext)) {
+            startReadRound();
+        }
+    }
+
+    /** The newest round a majority has echoed, counting this node, which is always current. */
+    private long confirmedContext() {
+        int othersNeeded = quorum - 1;
+        if (othersNeeded == 0) {
+            return readContext;
+        }
+        List<Long> echoes = new ArrayList<>();
+        for (int peer : peers) {
+            echoes.add(echoedContext.getOrDefault(peer, 0L));
+        }
+        echoes.sort((a, b) -> Long.compare(b, a)); // newest first
+        return echoes.get(othersNeeded - 1);
+    }
+
+    // ---- The log ----
+
+    private void appendAndPersist(Entry entry) {
+        append(entry);
+        toPersist.add(RaftRecords.entry(entry));
+    }
+
+    private void append(Entry entry) {
+        if (entry.index() != lastIndex() + 1) {
+            throw new IllegalStateException("entry " + entry.index() + " after " + lastIndex());
+        }
+        long previous = prefixHashes.isEmpty() ? 0 : prefixHashes.getLast();
+        log.add(entry);
+        prefixHashes.add(mix(previous, entry.index(), entry.term()));
+    }
+
+    /**
+     * Removes the entry at {@code index} and everything after it (design 8.5, step 5). On disk, the next
+     * entry record written at this index does the same at replay (ADR 0009).
+     */
+    private void truncateFrom(long index) {
+        log.subList((int) index - 1, log.size()).clear();
+        prefixHashes.subList((int) index - 1, prefixHashes.size()).clear();
+        durableIndex = Math.min(durableIndex, index - 1);
+    }
+
+    private long lastIndexOfTerm(long wanted) {
+        for (long i = lastIndex(); i >= 1; i--) {
+            long here = termAt(i);
+            if (here == wanted) {
+                return i;
+            }
+            if (here < wanted) {
+                return 0;
+            }
+        }
+        return 0;
+    }
+
+    private static long mix(long previous, long index, long entryTerm) {
+        long h = previous * 0x9E3779B97F4A7C15L + index;
+        h = (h ^ (h >>> 31)) * 0xBF58476D1CE4E5B9L + entryTerm;
+        return h ^ (h >>> 29);
     }
 
     private void persistHardState() {
@@ -364,9 +694,50 @@ public final class RaftCore {
         return leaderId == 0 ? Optional.empty() : Optional.of(leaderId);
     }
 
+    public long commitIndex() {
+        return commitIndex;
+    }
+
+    /** The highest entry handed out for applying. */
+    public long appliedIndex() {
+        return appliedIndex;
+    }
+
+    /** The log is on this node's disk up to here. */
+    public long durableIndex() {
+        return durableIndex;
+    }
+
+    /** Command bytes not yet committed; a leader refuses proposals past {@link #MAX_UNCOMMITTED_BYTES}. */
+    public long uncommittedBytes() {
+        long bytes = 0;
+        for (long i = commitIndex + 1; i <= lastIndex(); i++) {
+            bytes += entryAt(i).command().length();
+        }
+        return bytes;
+    }
+
     /** The log, as this node holds it in memory. */
     public List<Entry> log() {
         return List.copyOf(log);
+    }
+
+    /** The entry at {@code index}, 1 to {@link #lastIndex()}. */
+    public Entry entryAt(long index) {
+        return log.get((int) index - 1);
+    }
+
+    /** The term of the entry at {@code index}; 0 for index 0, before the first entry. */
+    public long termAt(long index) {
+        return index == 0 ? 0 : log.get((int) index - 1).term();
+    }
+
+    /**
+     * A hash of the index and term of every entry from 1 to {@code index}. Two logs with equal prefix hashes
+     * at an index almost surely agree up to it, which lets a checker compare logs in constant time.
+     */
+    public long prefixHash(long index) {
+        return index == 0 ? 0 : prefixHashes.get((int) index - 1);
     }
 
     public long lastIndex() {
@@ -374,6 +745,6 @@ public final class RaftCore {
     }
 
     public long lastTerm() {
-        return log.isEmpty() ? 0 : log.getLast().term();
+        return termAt(lastIndex());
     }
 }

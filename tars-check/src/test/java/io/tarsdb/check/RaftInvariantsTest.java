@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.tarsdb.check.RaftInvariants.EntryId;
 import io.tarsdb.check.RaftInvariants.NodeView;
+import io.tarsdb.common.Bytes;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -12,7 +13,12 @@ import org.junit.jupiter.api.Test;
 class RaftInvariantsTest {
 
     private static NodeView node(int id, boolean leader, long term, long durableTerm, EntryId... log) {
-        return new NodeView(id, leader, term, durableTerm, List.of(log));
+        return new NodeView(id, leader, term, durableTerm, 0, 0, RaftInvariants.LogView.of(List.of(log)));
+    }
+
+    private static NodeView committedNode(
+            int id, boolean leader, long term, long commit, long applied, EntryId... log) {
+        return new NodeView(id, leader, term, term, commit, applied, RaftInvariants.LogView.of(List.of(log)));
     }
 
     private static void assertViolation(String expected, Runnable action) {
@@ -59,6 +65,54 @@ class RaftInvariantsTest {
 
         RaftInvariants ahead = new RaftInvariants();
         assertViolation("monotonic term", () -> ahead.check(List.of(node(1, false, 3, 4))));
+    }
+
+    @Test
+    void aCommitIndexThatGoesBackOrPassesTheLogOrIsOvertakenByApplying() {
+        RaftInvariants checker = new RaftInvariants();
+        EntryId one = new EntryId(1, 1);
+        EntryId two = new EntryId(2, 1);
+        checker.check(List.of(committedNode(1, false, 1, 2, 2, one, two)));
+        assertViolation("monotonic commit", () -> checker.check(List.of(committedNode(1, false, 1, 1, 1, one, two))));
+        assertViolation(
+                "monotonic commit",
+                () -> new RaftInvariants().check(List.of(committedNode(1, false, 1, 3, 0, one, two))));
+        assertViolation(
+                "applied is committed",
+                () -> new RaftInvariants().check(List.of(committedNode(1, false, 1, 1, 2, one, two))));
+    }
+
+    @Test
+    void aLeaderWithoutACommittedEntry() {
+        RaftInvariants checker = new RaftInvariants();
+        EntryId one = new EntryId(1, 1);
+        EntryId two = new EntryId(2, 1);
+        checker.check(List.of(committedNode(1, false, 1, 2, 2, one, two))); // entry 2 committed in term 1
+        assertViolation("leader completeness", () -> checker.check(List.of(committedNode(2, true, 2, 0, 0, one))));
+    }
+
+    @Test
+    void twoNodesCommittingDifferentEntries() {
+        RaftInvariants checker = new RaftInvariants();
+        checker.check(List.of(committedNode(1, false, 2, 1, 0, new EntryId(1, 1))));
+        assertViolation(
+                "state machine safety",
+                () -> checker.check(List.of(committedNode(2, false, 2, 1, 0, new EntryId(1, 2)))));
+    }
+
+    @Test
+    void twoNodesApplyingDifferentEntriesAtOneIndex() {
+        RaftInvariants checker = new RaftInvariants();
+        checker.applied(1, 5, 2, Bytes.ofUtf8("put a"));
+        checker.applied(2, 5, 2, Bytes.ofUtf8("put a"));
+        assertViolation("state machine safety", () -> checker.applied(3, 5, 3, Bytes.ofUtf8("put b")));
+    }
+
+    @Test
+    void aSuccessBeforeTheEntriesAreOnDisk() {
+        RaftInvariants checker = new RaftInvariants();
+        checker.appendAcknowledged(2, 7, 7);
+        assertViolation("durability before promise", () -> checker.appendAcknowledged(2, 8, 7));
     }
 
     @Test

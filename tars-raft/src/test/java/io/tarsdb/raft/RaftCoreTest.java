@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import io.tarsdb.common.Bytes;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
 import io.tarsdb.env.RandomSource;
@@ -49,7 +50,7 @@ class RaftCoreTest {
                 members.add(i);
             }
             for (int id : members) {
-                cores.put(id, new RaftCore(id, members, OPTIONS, RaftRecords.Recovered.empty(), random(id), bugs));
+                cores.put(id, new RaftCore(id, members, OPTIONS, RaftRecords.Recovered.empty(), 0, random(id), bugs));
             }
         }
 
@@ -81,6 +82,9 @@ class RaftCoreTest {
             }
         }
 
+        final TreeMap<Integer, List<Entry>> applied = new TreeMap<>();
+        final TreeMap<Integer, List<Long>> readsReady = new TreeMap<>();
+
         void collect(RaftCore core) {
             Ready ready = core.takeReady();
             for (Outbound out : ready.sendNow()) {
@@ -88,6 +92,14 @@ class RaftCoreTest {
             }
             for (Outbound out : ready.sendAfterSync()) {
                 inFlight.add(new Object[] {core.id(), out}); // records are durable at once here
+            }
+            applied.computeIfAbsent(core.id(), k -> new ArrayList<>()).addAll(ready.committed());
+            for (ReadGrant grant : ready.readsReady()) {
+                readsReady.computeIfAbsent(core.id(), k -> new ArrayList<>()).add(grant.readId());
+            }
+            if (!ready.toPersist().isEmpty()) {
+                core.step(new Input.LogSynced(core.lastIndex()));
+                collect(core);
             }
         }
 
@@ -166,7 +178,7 @@ class RaftCoreTest {
     void aVoteGrantWaitsForTheVoteToBeDurable() {
         List<Integer> members = List.of(1, 2, 3);
         RaftCore voter =
-                new RaftCore(2, members, OPTIONS, RaftRecords.Recovered.empty(), random(2), PlantedBugs.none());
+                new RaftCore(2, members, OPTIONS, RaftRecords.Recovered.empty(), 0, random(2), PlantedBugs.none());
         voter.step(new Input.Receive(1, new RequestVote(1, 1, 0, 0, false)));
         Ready ready = voter.takeReady();
         assertEquals(List.of(RaftRecords.hardState(new HardState(1, 1, 0))), ready.toPersist());
@@ -178,7 +190,7 @@ class RaftCoreTest {
     void withB1TheGrantLeavesBeforeTheVoteIsDurable() {
         List<Integer> members = List.of(1, 2, 3);
         RaftCore voter = new RaftCore(
-                2, members, OPTIONS, RaftRecords.Recovered.empty(), random(2), PlantedBugs.of(PlantedBug.B1));
+                2, members, OPTIONS, RaftRecords.Recovered.empty(), 0, random(2), PlantedBugs.of(PlantedBug.B1));
         voter.step(new Input.Receive(1, new RequestVote(1, 1, 0, 0, false)));
         Ready ready = voter.takeReady();
         assertEquals(List.of(new Outbound(1, new RequestVoteReply(1, true, false))), ready.sendNow());
@@ -189,7 +201,7 @@ class RaftCoreTest {
         List<Integer> members = List.of(1, 2, 3);
         RaftRecords.Recovered withEntry = new RaftRecords.Recovered(
                 new HardState(3, 0, 0), List.of(new Entry(3, 1, io.tarsdb.common.Bytes.EMPTY)));
-        RaftCore voter = new RaftCore(2, members, OPTIONS, withEntry, random(2), PlantedBugs.none());
+        RaftCore voter = new RaftCore(2, members, OPTIONS, withEntry, 0, random(2), PlantedBugs.none());
         voter.step(new Input.Receive(1, new RequestVote(4, 1, 0, 0, false))); // empty log: not up to date
         assertFalse(granted(voter.takeReady()));
         assertEquals(4, voter.term(), "the higher term is adopted even when the vote is refused");
@@ -204,7 +216,8 @@ class RaftCoreTest {
     @Test
     void aPreVoteRequestDoesNotRaiseTheTermOfTheNodeAsked() {
         List<Integer> members = List.of(1, 2, 3);
-        RaftCore peer = new RaftCore(2, members, OPTIONS, RaftRecords.Recovered.empty(), random(2), PlantedBugs.none());
+        RaftCore peer =
+                new RaftCore(2, members, OPTIONS, RaftRecords.Recovered.empty(), 0, random(2), PlantedBugs.none());
         peer.step(new Input.Receive(1, new RequestVote(7, 1, 0, 0, true)));
         Ready ready = peer.takeReady();
         assertEquals(0, peer.term());
@@ -221,6 +234,124 @@ class RaftCoreTest {
         Cluster cluster = new Cluster(3, PlantedBugs.of(PlantedBug.B16));
         cluster.ticks(OPTIONS.electionTicksMax() * 10);
         assertTrue(cluster.leaders().isEmpty(), "same timeouts, same instant: no one ever wins");
+    }
+
+    // ---- Replication (design 8.5, 8.6) ----
+
+    private static Entry entry(long term, long index, String command) {
+        return new Entry(term, index, Bytes.ofUtf8(command));
+    }
+
+    @Test
+    void aWriteIsReplicatedCommittedAndAppliedOnEveryNode() {
+        Cluster cluster = new Cluster(3, PlantedBugs.none());
+        cluster.ticks(OPTIONS.electionTicksMax() + 5);
+        RaftCore leader = cluster.leaders().getFirst();
+        leader.step(new Input.Propose(Bytes.ofUtf8("put a")));
+        cluster.collect(leader);
+        cluster.deliver();
+        cluster.ticks(OPTIONS.heartbeatTicks()); // followers learn the commit index from the next heartbeat
+        for (RaftCore core : cluster.cores.values()) {
+            assertEquals(2, core.commitIndex());
+            List<Entry> applied = cluster.applied.get(core.id());
+            assertEquals(List.of(new Entry(1, 1, Bytes.EMPTY), entry(1, 2, "put a")), applied);
+        }
+    }
+
+    @Test
+    void aFollowerReplacesAConflictingSuffixAndReportsWhereATermStarts() {
+        RaftRecords.Recovered log = new RaftRecords.Recovered(
+                new HardState(2, 0, 0), List.of(entry(1, 1, "a"), entry(2, 2, "b"), entry(2, 3, "c")));
+        RaftCore follower = new RaftCore(2, List.of(1, 2, 3), OPTIONS, log, 0, random(2), PlantedBugs.none());
+        // The leader of term 3 thinks entry 3 has term 3: wrong, so report term 2, which starts at index 2.
+        follower.step(new Input.Receive(1, new AppendEntries(3, 1, 3, 3, List.of(), 0, 0)));
+        assertEquals(
+                List.of(new Outbound(1, new Message.AppendEntriesReply(3, false, 0, 2, 2, 0))),
+                follower.takeReady().sendNow());
+        follower.step(new Input.Receive(1, new AppendEntries(3, 1, 1, 1, List.of(entry(3, 2, "x")), 0, 0)));
+        Ready ready = follower.takeReady();
+        assertEquals(List.of(entry(1, 1, "a"), entry(3, 2, "x")), follower.log());
+        assertEquals(
+                List.of(new Outbound(1, new Message.AppendEntriesReply(3, true, 2, 0, 0, 0))),
+                ready.sendAfterSync(),
+                "success waits for the new entry to be durable");
+    }
+
+    @Test
+    void aLateShorterRequestDoesNotCutOffNewerEntriesUnlessB3IsOn() {
+        for (boolean b3 : new boolean[] {false, true}) {
+            RaftCore follower = new RaftCore(
+                    2,
+                    List.of(1, 2, 3),
+                    OPTIONS,
+                    RaftRecords.Recovered.empty(),
+                    0,
+                    random(2),
+                    b3 ? PlantedBugs.of(PlantedBug.B3) : PlantedBugs.none());
+            List<Entry> three = List.of(entry(1, 1, "a"), entry(1, 2, "b"), entry(1, 3, "c"));
+            follower.step(new Input.Receive(1, new AppendEntries(1, 1, 0, 0, three, 0, 0)));
+            follower.step(new Input.Receive(1, new AppendEntries(1, 1, 0, 0, three.subList(0, 1), 0, 0)));
+            assertEquals(b3 ? 1 : 3, follower.lastIndex());
+        }
+    }
+
+    @Test
+    void withB4SuccessLeavesBeforeTheEntriesAreDurable() {
+        RaftCore follower = new RaftCore(
+                2,
+                List.of(1, 2, 3),
+                OPTIONS,
+                RaftRecords.Recovered.empty(),
+                0,
+                random(2),
+                PlantedBugs.of(PlantedBug.B4));
+        follower.step(new Input.Receive(1, new AppendEntries(1, 1, 0, 0, List.of(entry(1, 1, "a")), 0, 0)));
+        Ready ready = follower.takeReady();
+        assertEquals(List.of(new Outbound(1, new Message.AppendEntriesReply(1, true, 1, 0, 0, 0))), ready.sendNow());
+    }
+
+    @Test
+    void aLeaderNeverCommitsAnOldTermEntryByCountingCopiesUnlessB2IsOn() {
+        for (boolean b2 : new boolean[] {false, true}) {
+            RaftRecords.Recovered log = new RaftRecords.Recovered(new HardState(3, 0, 0), List.of(entry(2, 1, "old")));
+            RaftCore leader = new RaftCore(
+                    1,
+                    List.of(1, 2, 3),
+                    OPTIONS,
+                    log,
+                    0,
+                    random(1),
+                    b2 ? PlantedBugs.of(PlantedBug.B2) : PlantedBugs.none());
+            for (int i = 0; i < OPTIONS.electionTicksMax(); i++) {
+                leader.step(new Input.Tick());
+            }
+            leader.step(new Input.Receive(2, new RequestVoteReply(4, true, true)));
+            leader.step(new Input.Receive(2, new RequestVoteReply(4, true, false)));
+            assertEquals(Role.LEADER, leader.role());
+            leader.step(new Input.LogSynced(2)); // its own copy of the no-op, entry 2, is durable
+            // Node 2 now holds entry 1 (term 2) but not yet the no-op: two copies of an old-term entry.
+            leader.step(new Input.Receive(2, new Message.AppendEntriesReply(4, true, 1, 0, 0, 0)));
+            assertEquals(b2 ? 1 : 0, leader.commitIndex());
+        }
+    }
+
+    // ---- ReadIndex (design 9.3) ----
+
+    @Test
+    void aReadIsGrantedOnceAMajorityConfirmsTheLeaderAndNeverOnAnIsolatedOne() {
+        Cluster cluster = new Cluster(3, PlantedBugs.none());
+        cluster.ticks(OPTIONS.electionTicksMax() + 5);
+        RaftCore leader = cluster.leaders().getFirst();
+        leader.step(new Input.ReadRequest(7));
+        cluster.collect(leader);
+        cluster.deliver();
+        assertEquals(List.of(7L), cluster.readsReady.get(leader.id()));
+
+        cluster.isolate(leader.id());
+        leader.step(new Input.ReadRequest(8));
+        cluster.collect(leader);
+        cluster.ticks(OPTIONS.electionTicksMin()); // heartbeats retry the round, but no one answers
+        assertEquals(List.of(7L), cluster.readsReady.get(leader.id()));
     }
 
     private static boolean granted(Ready ready) {

@@ -26,9 +26,9 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | 4.8 Raft in brief | [0004](0004-raft.md) | Raft with PreVote, CheckQuorum, ReadIndex |
 | 5.1–5.5 Layers, Env, event loop | [0002](0002-single-threaded-core-behind-env.md) | Single-threaded core behind Env |
 | 5.2 The environment interface | [0024](0024-group-commit-as-a-task.md) | Log flushing runs as one TaskRunner task |
-| 5.3 Modules | [0016](0016-package-and-group-io-tarsdb.md), [0020](0020-tars-log-module.md) | Package root `io.tarsdb`; **Changes**: new module `tars-log` between env and storage/raft |
+| 5.3 Modules | [0016](0016-package-and-group-io-tarsdb.md), [0020](0020-tars-log-module.md), [0041](0041-client-protocol-and-key-namespace.md) | Package root `io.tarsdb`; **Changes**: new module `tars-log` between env and storage/raft; the client protocol lives in tars-common |
 | 5.4 The determinism rules | [0018](0018-strict-determinism-rules.md) | **Changes**: stricter bans than the design's wording |
-| 5.6 The Raft core | [0003](0003-raft-core-pure-step-function.md), [0036](0036-election-only-raft-core.md), [0037](0037-raft-records-and-node-durability.md) | Pure step function returning a Ready batch; its fields grow with the milestones; promises wait for everything appended so far |
+| 5.6 The Raft core | [0003](0003-raft-core-pure-step-function.md), [0036](0036-election-only-raft-core.md), [0037](0037-raft-records-and-node-durability.md), [0040](0040-replication-details.md) | Pure step function returning a Ready batch; its fields grow with the milestones; promises wait for everything appended so far; flushes reported by index; stale held-back promises dropped |
 | 5.7 Threads in the real runtime | [0024](0024-group-commit-as-a-task.md), [0034](0034-background-work-and-back-pressure.md) | No log writer thread; one in-flight flush task; one background job and one deletion task |
 | 6.1 Interface | [0029](0029-point-in-time-scans.md), [0033](0033-scans-pin-their-files.md) | Scans see the engine as of the moment they begin, and must be closed |
 | 6.2 Keys inside the engine | [0030](0030-sstable-byte-layout.md) | On disk: user key, then 8 bytes of sequence << 8 \| type |
@@ -51,20 +51,24 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | 7.8 Reading the log at startup | [0021](0021-length-check-in-record-frame.md), [0023](0023-replay-rules-beyond-the-table.md) | **Changes**: stricter torn-versus-corrupt rules than the design's table |
 | 8 Raft | [0004](0004-raft.md) | Raft and its extensions |
 | 8.3–8.4, 8.7 Message rules, elections, CheckQuorum | [0036](0036-election-only-raft-core.md) | Pre-votes never raise a term; when a pre-vote is granted; CheckQuorum windows |
-| 9.2 Sessions | [0010](0010-sessions-inside-engine.md) | Sessions stored inside the engine |
-| 9.3–9.4 Reads | [0011](0011-readindex-default.md) | ReadIndex by default |
+| 8.5–8.6, 8.10 Replication, commit rule, batching | [0040](0040-replication-details.md) | Commit index written only with term and vote; apply only what the node's disk holds; lost messages resent at the next heartbeat; a batch counts 16 bytes per entry |
+| 9.2 Sessions | [0010](0010-sessions-inside-engine.md), [0041](0041-client-protocol-and-key-namespace.md), [0042](0042-client-library-and-history-checking.md) | Sessions stored inside the engine; a namespace byte before every key; keys up to 1,023 bytes, values up to 1 MiB − 1 KiB; a stale duplicate changes nothing |
+| 9.3–9.4 Reads | [0011](0011-readindex-default.md), [0045](0045-readindex-in-milestone-5.md) | ReadIndex by default; **Changes**: ReadIndex built in milestone 5 |
+| 9.6 Client library | [0042](0042-client-library-and-history-checking.md) | 500 ms per attempt; the sequence number moves on after an unknown outcome |
 | 10 Snapshots | [0012](0012-snapshots-hard-linked-sstables.md) | Hard-linked SSTable sets |
-| 11.1 Wire protocol | [0013](0013-hand-written-binary-protocol.md), [0017](0017-little-endian-fixed-integers.md) | Hand-written frames, little-endian |
+| 11.1 Wire protocol | [0013](0013-hand-written-binary-protocol.md), [0017](0017-little-endian-fixed-integers.md), [0041](0041-client-protocol-and-key-namespace.md) | Hand-written frames, little-endian; client messages and results in `io.tarsdb.common.protocol` |
+| 11.4, 11.6 Applied index, settings | [0040](0040-replication-details.md) | Restart commit index is the larger of the recorded and applied ones; `raft.maxBatchBytes` is a setting |
 | 11.7 Command-line tools | [0035](0035-real-runtime-tools-and-benchmarks.md) | `verify`, `dump-sst`, `dump-log` in tars-server, logic beside the formats |
-| 12.2–12.3 Plans, simulated network | [0038](0038-fault-plans-and-calm-phases.md) | Text fault-plan format; each seed picks a default or data-centre network |
+| 12.2–12.3 Plans, simulated network | [0038](0038-fault-plans-and-calm-phases.md), [0042](0042-client-library-and-history-checking.md), [0044](0044-churn-fault-and-small-batches.md) | Text fault-plan format; each seed picks a default or data-centre network; clients never cut off; a churn fault; each seed picks a batch limit |
 | 12.4 Simulated disk | [0025](0025-simulated-disk-crash-model.md) | The crash model in detail |
 | 12.8 Engine simulator | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | SSTables damaged too; a failure needs an injected fault |
-| 12.6, 13.1, 13.3 Calm phases, invariants, liveness | [0038](0038-fault-plans-and-calm-phases.md) | Calm ends at a stable leader; term checks on durable state; checkers see views |
-| 13.2 Linearizability checker | [0014](0014-own-linearizability-checker.md) | Our own checker, cross-checked with Porcupine |
-| 13.5 Planted bugs | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0039](0039-election-bugs-planted-early.md) | **Changes**: B11 and B12 planted in milestone 2, not 3; B1 and B16 in milestone 4 |
+| 12.7 Simulated clients | [0042](0042-client-library-and-history-checking.md) | 3 to 5 clients on 3 keys; the operation mix; unique values; final reads |
+| 12.6, 13.1, 13.3 Calm phases, invariants, liveness | [0038](0038-fault-plans-and-calm-phases.md), [0042](0042-client-library-and-history-checking.md), [0043](0043-invariants-by-prefix-hash.md) | Calm ends at a stable leader; term checks on durable state; checkers see views; calm also waits for clients; logs compared by prefix hash |
+| 13.2 Linearizability checker | [0014](0014-own-linearizability-checker.md), [0042](0042-client-library-and-history-checking.md) | Our own checker; **Changes**: cross-checked by a brute-force search now, Porcupine later; "unknown" fails the run |
+| 13.5 Planted bugs | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0039](0039-election-bugs-planted-early.md), [0044](0044-churn-fault-and-small-batches.md) | **Changes**: B11 and B12 planted in milestone 2, not 3; B1 and B16 in milestone 4; churn fault added so B2 is found |
 | 14.1 Layers of testing | [0019](0019-build-tooling-versions.md) | JUnit, jqwik, ArchUnit versions |
 | 15.2–15.3 Benchmark method, engine benchmarks | [0035](0035-real-runtime-tools-and-benchmarks.md) | **Changes**: engine benchmarks are closed loop; results only from native Linux |
-| 17.1 Milestones | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0035](0035-real-runtime-tools-and-benchmarks.md), [0039](0039-election-bugs-planted-early.md) | **Changes**: B11 and B12 detection moved earlier; real files and threads built in milestone 3; the first benchmark page waits for Linux; B1 and B16 detection moved earlier |
+| 17.1 Milestones | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0035](0035-real-runtime-tools-and-benchmarks.md), [0039](0039-election-bugs-planted-early.md), [0045](0045-readindex-in-milestone-5.md) | **Changes**: B11 and B12 detection moved earlier; real files and threads built in milestone 3; the first benchmark page waits for Linux; B1 and B16 detection moved earlier; ReadIndex built in milestone 5 |
 | 17.4 Repository layout | [0016](0016-package-and-group-io-tarsdb.md) | Group and package `io.tarsdb` |
 | 17.5 Coding conventions | [0019](0019-build-tooling-versions.md) | Formatter and enforcer settings |
 | 18.1 Decisions made | [0001](0001-java-25.md)–[0015](0015-fixed-membership.md) | One record per decision in the design's table |
@@ -112,3 +116,9 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | [0037](0037-raft-records-and-node-durability.md) | Raft record layout; promises wait for everything appended so far | 5.6, 7.2 | Fills a gap |
 | [0038](0038-fault-plans-and-calm-phases.md) | Text fault plans; calm until a stable leader; per-seed network speed | 12.2, 12.3, 12.6, 13.1, 13.3 | Fills a gap |
 | [0039](0039-election-bugs-planted-early.md) | B1 and B16 planted in milestone 4 | 13.5, 17.1 | Changes |
+| [0040](0040-replication-details.md) | Commit index persistence, applying only durable entries, flushes by index, resending, batch size | 5.6, 8.5, 8.6, 8.10, 11.4 | Fills a gap |
+| [0041](0041-client-protocol-and-key-namespace.md) | Client protocol in tars-common; namespace byte; key and value limits | 5.3, 9.1, 9.2, 11.1 | Fills a gap |
+| [0042](0042-client-library-and-history-checking.md) | Client attempt timeout and sequence rules; simulated clients; checker cross-checked in Java | 9.2, 9.6, 12.3, 12.7, 13.2, 13.3 | Changes |
+| [0043](0043-invariants-by-prefix-hash.md) | Raft invariants checked with prefix hashes | 13.1 | Records |
+| [0044](0044-churn-fault-and-small-batches.md) | A churn fault and one-entry batches, so B2 is found | 12.2, 12.3, 13.5 | Changes |
+| [0045](0045-readindex-in-milestone-5.md) | ReadIndex built in milestone 5 | 9.3, 17.1 | Changes |

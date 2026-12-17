@@ -5,12 +5,12 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 4 of 10** (simulator and elections). A single-node LSM store that survives 10,000
-> simulated crashes, and Raft elections (PreVote, CheckQuorum) checked across 2,000 simulated clusters with
-> partitions, message loss and crashes: never two leaders in a term, and a leader always emerges once faults
-> stop. The engine benchmark harness runs against RocksDB; its first published numbers will come from native
-> Linux ([ADR 0035](docs/adr/0035-real-runtime-tools-and-benchmarks.md)). Next: log replication and the state
-> machine.
+> Status: **milestone 5 of 10** (replication and the state machine). A single-node LSM store that survives
+> 10,000 simulated crashes, and a Raft-replicated store checked across 2,000 simulated clusters with
+> partitions, message loss, duplication and crashes. Simulated clients write and read through the real client
+> library (sessions make retried writes exactly-once; reads use ReadIndex). Over a million client operations
+> are checked linearizable, the Raft invariants hold after every event, and the planted bugs B1 to B5, B9 and
+> B16 are each caught. Next: the other read modes and hardening.
 
 ## Build
 
@@ -66,16 +66,42 @@ nodes 3
 chaos 8.000s
   at 0.731s partition 1 | 2 3 for 2.140s
   at 3.000s isolate-leader for 1.000s
+  at 3.500s churn for 2.000s
   at 6.000s crash 3 restart-after 0.800s
 calm
 ```
 
-During chaos, faults strike; during calm, everything heals and the cluster must settle on one leader within
-twenty election timeouts. After every event, a checker looks inside every node at once for the Raft
-invariants that elections can break: two leaders in one term, a term going backwards (even across a crash),
-two votes in one term, or a vote promised before it is on disk. The test runs 2,000 seeds, replays seeds to
-check runs are deterministic, and switches on planted bugs B1 (a vote sent before it is saved) and B16 (every
-node waits the same election timeout) to check they are caught.
+Faults include partitions, one-way cuts, slow links, message loss and crashes. One more, churn, cuts off
+each new leader as soon as it wins or as soon as it commits.
+
+Simulated clients run throughout, through the real client library. They put, delete, compare-and-set and
+read a few shared keys, and record when each operation started and ended and what it returned.
+
+During chaos, faults strike. During calm, everything heals, and within twenty election timeouts the cluster
+must have one stable leader, every node must have caught up, and every client must be served again.
+
+After every event, a checker looks inside every node at once for the Raft invariants:
+
+- one leader per term, and one vote per node per term;
+- no term or commit index going backwards;
+- no vote or acknowledgement promised before it is on disk;
+- matching logs, and committed entries never lost by a later leader;
+- the same entry applied at each index everywhere.
+
+At the end, every client reads every key, and a
+[linearizability checker](tars-check/src/main/java/io/tarsdb/check/LinearizabilityChecker.java) searches for
+one order of all the operations that explains every result.
+
+The test runs 2,000 seeds, replays seeds to check runs are deterministic, and switches on these planted bugs
+to check each is caught:
+
+- B1: a vote sent before it is saved
+- B2: an old-term entry committed by counting copies
+- B3: a follower that truncates on any shorter message
+- B4: success replied before the entries are on disk
+- B5: a candidate with an out-of-date log that wins
+- B9: no duplicate check for retried writes
+- B16: every node waits the same election timeout
 
 ## Determinism rules
 
@@ -104,17 +130,17 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 
 | Module | Contents | Milestone |
 |---|---|---|
-| `tars-common` | Bytes, CRC32C, XXH64, varints, byte reader/writer; the determinism rules | 0 |
+| `tars-common` | Bytes, CRC32C, XXH64, varints, byte reader/writer; the determinism rules; the client protocol (5) | 0, 5 |
 | `tars-env` | The `Env` interface: clock, timers, randomness, storage, network, background tasks | 0 |
 | `tars-log` | Durable append-only log: checksummed records, segments, group commit, torn-tail recovery | 1 |
 | `tars-storage` | LSM storage engine: memtables, SSTables with bloom filters, block and table caches, manifest, scans, compaction, verifier | 1–3 |
-| `tars-raft` | Raft core: elections, PreVote, CheckQuorum (4); replication and the Raft log store (5–7) | 4–7 |
+| `tars-raft` | Raft core: elections, PreVote, CheckQuorum (4); replication, commit, ReadIndex (5); snapshots (7) | 4–7 |
 | `tars-node` | Raft node and message codec (4); state machine, sessions, event loop (5) | 4–5 |
-| `tars-client` | Client library | 5 |
+| `tars-client` | Client library: leader discovery, retries with backoff, sessions | 5 |
 | `tars-env-real` | Real files, event loop and worker threads (3); TCP and clock | 3, 8 |
 | `tars-server` | `tars` command-line tools (3); server process | 3, 8 |
 | `tars-check` | Raft invariant checker (4); linearizability checker (5) | 4–6 |
-| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4–7) | 1–7 |
+| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5) | 1–7 |
 | `tars-bench` | Engine benchmarks against RocksDB (3); cluster benchmarks | 3, 9 |
 
 ## Documents

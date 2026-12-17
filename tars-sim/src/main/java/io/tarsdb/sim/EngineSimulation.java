@@ -133,7 +133,8 @@ public final class EngineSimulation {
                     blockCacheBytes,
                     tableCacheFiles,
                     manifestBytes,
-                    compaction);
+                    compaction,
+                    true);
         }
     }
 
@@ -514,7 +515,7 @@ public final class EngineSimulation {
         if (engine.durableSequence() != p) {
             throw new CheckFailed("durable sequence " + engine.durableSequence() + " after recovering to " + p);
         }
-        for (String repair : engine.recovery().repairs()) {
+        for (String repair : engine.recovery().orElseThrow().repairs()) {
             trace.record("repair " + repair);
             if (repair.contains("torn")) {
                 tornTails++;

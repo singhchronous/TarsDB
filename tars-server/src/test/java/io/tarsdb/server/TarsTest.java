@@ -40,7 +40,8 @@ class TarsTest {
             1 << 20,
             50,
             64 << 10,
-            new CompactionOptions(2, 8, 12, 64 << 10, 4, 32 << 10));
+            new CompactionOptions(2, 8, 12, 64 << 10, 4, 32 << 10),
+            true);
 
     /** Opens the engine on {@link #data}, runs {@code body} on the event loop, waits for quiet, closes. */
     private interface Body {

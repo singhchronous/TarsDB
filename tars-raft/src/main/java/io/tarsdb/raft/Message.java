@@ -34,7 +34,7 @@ public sealed interface Message {
     /**
      * Entries to append, or with none, a heartbeat (design 8.5).
      *
-     * @param readContext a counter followers echo back, for ReadIndex (milestone 6)
+     * @param readContext the leader's newest read round, which followers echo back (design 9.3)
      */
     record AppendEntries(
             long term,

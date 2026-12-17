@@ -18,6 +18,7 @@ class FaultPlanTest {
               at 1.200s cut 2 -> 1 for 1.500s
               at 2.000s bridge 2 joins 1 | 3 for 2.000s
               at 3.000s isolate-leader for 1.000s
+              at 3.500s churn for 2.000s
               at 4.000s slow 1 -> 3 x100 for 2.000s
               at 5.000s loss 0.200 for 3.000s
               at 6.000s crash 3 restart-after 0.800s
@@ -29,10 +30,12 @@ class FaultPlanTest {
         FaultPlan plan = FaultPlan.parse(EXAMPLE);
         assertEquals(3, plan.nodes());
         FaultPlan.Phase.Chaos chaos = (FaultPlan.Phase.Chaos) plan.phases().getFirst();
-        assertEquals(7, chaos.faults().size());
+        assertEquals(8, chaos.faults().size());
         assertEquals(
                 new FaultPlan.Fault.Bridge(2, List.of(1), List.of(3), 2_000_000_000L),
                 chaos.faults().get(2).fault());
+        assertEquals(
+                new FaultPlan.Fault.Churn(2_000_000_000L), chaos.faults().get(4).fault());
         assertEquals(EXAMPLE.replace("# a comment\n", ""), plan.format());
     }
 

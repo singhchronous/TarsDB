@@ -11,6 +11,10 @@ import java.util.TreeMap;
  * made a hundred times slower. A design that is correct here is correct against any real transport.
  *
  * <p>Faults overlap freely: each cut or slowdown is counted, and a link is cut while any fault cuts it.
+ *
+ * <p>Clients connect to every node. Their messages see the same latency, loss and duplication, but faults
+ * between nodes never cut them off: a client can still reach a node the rest of the cluster cannot, which is
+ * exactly when a stale read would show (ADR 0042).
  */
 public final class SimNetwork {
 
@@ -51,7 +55,8 @@ public final class SimNetwork {
     private final SimKernel kernel;
     private final RandomSource random;
     private final Settings settings;
-    private final TreeMap<Integer, Network.Receiver> receivers = new TreeMap<>();
+    private final TreeMap<Integer, Network.Receiver> receivers = new TreeMap<>(); // nodes, by id
+    private final TreeMap<Long, Network.Receiver> clients = new TreeMap<>(); // clients, by connection id
     private final TreeMap<String, Integer> cuts = new TreeMap<>(); // "from>to" -> how many faults cut it
     private final TreeMap<String, Integer> slow = new TreeMap<>(); // "from>to" -> factor
     private double lossProbability;
@@ -78,8 +83,9 @@ public final class SimNetwork {
         return new Network() {
             @Override
             public void send(Endpoint to, byte[] message) {
-                if (to instanceof Endpoint.Node node) {
-                    SimNetwork.this.send(id, node.id(), message);
+                switch (to) {
+                    case Endpoint.Node node -> SimNetwork.this.send(id, node.id(), message);
+                    case Endpoint.Client client -> toClient(id, client.connectionId(), message);
                 }
             }
 
@@ -88,6 +94,72 @@ public final class SimNetwork {
                 receivers.put(id, receiver);
             }
         };
+    }
+
+    /** The network as client {@code connectionId} sees it: it reaches every node. */
+    public Network clientEndpoint(long connectionId) {
+        return new Network() {
+            @Override
+            public void send(Endpoint to, byte[] message) {
+                if (to instanceof Endpoint.Node node) {
+                    fromClient(connectionId, node.id(), message);
+                }
+            }
+
+            @Override
+            public void setReceiver(Receiver receiver) {
+                clients.put(connectionId, receiver);
+            }
+        };
+    }
+
+    private void fromClient(long client, int to, byte[] message) {
+        sent++;
+        if (random.chance(lossProbability)) {
+            lost++;
+            return;
+        }
+        int copies = duplicates && random.chance(settings.duplicateProbability()) ? 2 : 1;
+        duplicated += copies - 1;
+        for (int i = 0; i < copies; i++) {
+            kernel.schedule(latency(1), "deliver c" + client + ">" + to, () -> {
+                Network.Receiver receiver = receivers.get(to);
+                if (receiver == null) {
+                    lost++;
+                    return;
+                }
+                delivered++;
+                receiver.onMessage(new Network.Endpoint.Client(client), message);
+            });
+        }
+    }
+
+    private void toClient(int from, long client, byte[] message) {
+        sent++;
+        if (random.chance(lossProbability)) {
+            lost++;
+            return;
+        }
+        int copies = duplicates && random.chance(settings.duplicateProbability()) ? 2 : 1;
+        duplicated += copies - 1;
+        for (int i = 0; i < copies; i++) {
+            kernel.schedule(latency(1), "deliver " + from + ">c" + client, () -> {
+                Network.Receiver receiver = clients.get(client);
+                if (receiver == null) {
+                    lost++;
+                    return;
+                }
+                delivered++;
+                receiver.onMessage(new Network.Endpoint.Node(from), message);
+            });
+        }
+    }
+
+    private long latency(int factor) {
+        long latency = random.chance(settings.tailProbability())
+                ? random.nextLongBetween(settings.maxLatencyNanos(), settings.tailMaxNanos())
+                : random.nextLongBetween(settings.minLatencyNanos(), settings.maxLatencyNanos());
+        return latency * factor;
     }
 
     /** The node has crashed: messages to it are lost until a new incarnation sets a receiver. */
@@ -110,10 +182,7 @@ public final class SimNetwork {
     }
 
     private void schedule(int from, int to, byte[] message) {
-        long latency = random.chance(settings.tailProbability())
-                ? random.nextLongBetween(settings.maxLatencyNanos(), settings.tailMaxNanos())
-                : random.nextLongBetween(settings.minLatencyNanos(), settings.maxLatencyNanos());
-        latency *= slow.getOrDefault(from + ">" + to, 1);
+        long latency = latency(slow.getOrDefault(from + ">" + to, 1));
         kernel.schedule(latency, "deliver " + from + ">" + to, () -> {
             Network.Receiver receiver = receivers.get(to);
             // A cut that started while the message was in flight loses it too.

@@ -23,6 +23,7 @@ import java.util.TreeSet;
  *   at 1.200s cut 2 -> 1 for 1.500s            messages from 2 to 1 are lost; 1 still reaches 2
  *   at 2.000s bridge 2 joins 1 | 3 for 2.000s  1 and 3 cannot reach each other; 2 reaches both
  *   at 3.000s isolate-leader for 1.000s        whichever node leads at 3.000s is cut off from all
+ *   at 3.500s churn for 2.000s                 each new leader is cut off from all soon after it wins
  *   at 4.000s slow 1 -> 3 x100 for 2.000s      messages from 1 to 3 take 100 times longer
  *   at 5.000s loss 0.200 for 3.000s            each message is lost with probability 0.2
  *   at 6.000s crash 3 restart-after 0.800s     node 3 crashes, and restarts 0.8 s later
@@ -150,6 +151,20 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             }
         }
 
+        /**
+         * A flapping leader: while this lasts, every node that becomes leader is cut off from every other node
+         * soon after it wins, for a while. How soon and for how long the seed decides. It leaves behind
+         * leaders of many terms with entries no one else has, which is what the commit rule guards against
+         * (design 8.6, Figure 8 of the Raft paper; ADR 0044).
+         */
+        record Churn(long durationNanos) implements Fault {
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of();
+            }
+        }
+
         /** Messages from {@code from} to {@code to} take {@code factor} times as long. */
         record Slow(int from, int to, int factor, long durationNanos) implements Fault {
 
@@ -223,6 +238,7 @@ public record FaultPlan(int nodes, List<Phase> phases) {
                 "bridge " + b.bridge() + " joins " + ids(b.left()) + " | " + ids(b.right()) + " for "
                         + seconds(b.durationNanos());
             case Fault.IsolateLeader i -> "isolate-leader for " + seconds(i.durationNanos());
+            case Fault.Churn c -> "churn for " + seconds(c.durationNanos());
             case Fault.Slow s ->
                 "slow " + s.from() + " -> " + s.to() + " x" + s.factor() + " for " + seconds(s.durationNanos());
             case Fault.Loss l ->
@@ -317,6 +333,11 @@ public record FaultPlan(int nodes, List<Phase> phases) {
                 expectLength(w, forAt + 2);
                 yield new Fault.IsolateLeader(parseSeconds(w[forAt + 1]));
             }
+            case "churn" -> {
+                int forAt = expectFor(w);
+                expectLength(w, forAt + 2);
+                yield new Fault.Churn(parseSeconds(w[forAt + 1]));
+            }
             case "slow" -> {
                 expect(w, 4, "->");
                 if (!w[6].startsWith("x")) {
@@ -373,7 +394,7 @@ public record FaultPlan(int nodes, List<Phase> phases) {
         long duration = millis(random.nextLongBetween(200, 5_000));
         int a = 1 + random.nextInt(nodes);
         int b = 1 + (a + random.nextInt(nodes - 1)) % nodes; // a different node
-        return switch (random.nextInt(10)) {
+        return switch (random.nextInt(12)) {
             case 0, 1 -> {
                 List<Integer> left = new ArrayList<>();
                 List<Integer> right = new ArrayList<>();
@@ -407,6 +428,8 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             case 5 -> new Fault.Slow(a, b, 100, duration);
             // whole thousandths, so the text form (three decimals) holds the exact value
             case 6 -> new Fault.Loss((50 + random.nextInt(451)) / 1000.0, duration);
+            // longer than other faults: the damage needs several leaders in a row (ADR 0044)
+            case 7, 8 -> new Fault.Churn(millis(random.nextLongBetween(5_000, 20_000)));
             default -> new Fault.Crash(a, millis(random.nextLongBetween(100, 5_000)));
         };
     }

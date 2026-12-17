@@ -29,7 +29,7 @@ class LsmEngineTest {
 
     private static LsmEngine.Options options(long memtableBytes, long manifestBytes) {
         return new LsmEngine.Options(
-                "engine", 4096, memtableBytes, 128, 1 << 12, 2, manifestBytes, CompactionOptions.defaults());
+                "engine", 4096, memtableBytes, 128, 1 << 12, 2, manifestBytes, CompactionOptions.defaults(), true);
     }
 
     private static final class Process {
@@ -88,7 +88,7 @@ class LsmEngineTest {
     /** Tiny levels: level 0 compacts at 2 files, level 1 holds 1 KiB, each level 2x the last, 512-byte files. */
     private static LsmEngine.Options tinyLevels() {
         return new LsmEngine.Options(
-                "engine", 4096, 300, 128, 1 << 12, 4, 1 << 20, new CompactionOptions(2, 6, 10, 1024, 2, 512));
+                "engine", 4096, 300, 128, 1 << 12, 4, 1 << 20, new CompactionOptions(2, 6, 10, 1024, 2, 512), true);
     }
 
     private static List<String> tables(SimDisk disk) throws IOException {
@@ -99,6 +99,44 @@ class LsmEngineTest {
             }
         }
         return names;
+    }
+
+    @Test
+    void withoutItsLogTheEngineKeepsExactlyWhatItFlushed() throws IOException {
+        // design 6.4, ADR 0007: under Raft the engine has no log; the Raft log replays the rest.
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(disk, trace, 1, options(2 << 10, 64 << 10).withoutWriteAheadLog());
+        fill(first, 500);
+        assertTrue(disk.list("engine").stream().noneMatch(n -> n.endsWith(".wal")), "no log files expected");
+        long flushed = first.engine.flushedSequence();
+        assertTrue(flushed > 0 && flushed < 500, "flushed up to " + flushed);
+        assertEquals(flushed, first.engine.durableSequence(), "durable means flushed when there is no log");
+        disk.crash();
+
+        Process second = new Process(disk, trace, 2, options(2 << 10, 64 << 10).withoutWriteAheadLog());
+        assertEquals(flushed, second.engine.lastSequence());
+        assertTrue(second.engine.recovery().isEmpty());
+        // Exactly the first `flushed` writes survive: the same as a fresh engine given only those.
+        Process reference = new Process(
+                new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), new Trace()),
+                new Trace(),
+                3,
+                options(2 << 10, 64 << 10).withoutWriteAheadLog());
+        assertMatches(second.engine, fill(reference, (int) flushed));
+    }
+
+    @Test
+    void anEngineWithoutItsLogRefusesADirectoryThatHasOne() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(disk, trace, 1, options(1 << 20, 64 << 10));
+        fill(first, 10);
+        first.engine.close();
+        disk.crash();
+        assertThrows(
+                CorruptionException.class,
+                () -> new Process(disk, trace, 2, options(1 << 20, 64 << 10).withoutWriteAheadLog()));
     }
 
     @Test
@@ -167,7 +205,7 @@ class LsmEngineTest {
         assertEquals(flushed, second.engine.flushedSequence());
         assertEquals(300, second.engine.lastSequence());
         // Only writes after the flushed sequence come from the log; the rest come from SSTables.
-        assertEquals(300 - flushed, second.engine.recovery().records());
+        assertEquals(300 - flushed, second.engine.recovery().orElseThrow().records());
         assertMatches(second.engine, model);
     }
 

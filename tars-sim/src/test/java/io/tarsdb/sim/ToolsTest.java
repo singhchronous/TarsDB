@@ -32,7 +32,7 @@ class ToolsTest {
                 disk,
                 new SimTaskRunner(kernel, new SplitMix64(1), 1_000, 50_000),
                 new LsmEngine.Options(
-                        "engine", 4096, 300, 128, 0, 4, 1 << 20, new CompactionOptions(2, 6, 10, 1024, 2, 512)),
+                        "engine", 4096, 300, 128, 0, 4, 1 << 20, new CompactionOptions(2, 6, 10, 1024, 2, 512), true),
                 PlantedBugs.none());
         for (int i = 1; i <= writes; i++) {
             Bytes key = Bytes.ofUtf8("k" + (i % 50));
