@@ -43,8 +43,8 @@ public sealed interface ClientRequest {
     record CompareAndSet(long requestId, long clientId, long sequence, Bytes key, Optional<Bytes> expected, Bytes value)
             implements Write {}
 
-    /** A linearizable read, served by ReadIndex (design 9.3). */
-    record Get(long requestId, Bytes key) implements ClientRequest {}
+    /** A read, answered as {@code mode} says (design 9.3, 9.4). */
+    record Get(long requestId, Bytes key, ReadMode mode) implements ClientRequest {}
 
     /** The reply to a request. */
     record Reply(long requestId, Result result) {}

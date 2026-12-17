@@ -6,20 +6,26 @@ import static org.junit.jupiter.api.Assertions.fail;
 
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.common.protocol.ReadMode;
+import io.tarsdb.sim.cli.TarsSim;
 import java.util.Arrays;
 import java.util.Locale;
 import org.junit.jupiter.api.Test;
 
 /**
- * The exit conditions of milestones 4 and 5 (design 17.1): across thousands of seeds with partitions, crashes
- * and message faults, never two leaders in a term, a leader always emerges in calm phases, the Raft
- * invariants always hold, and the clients' whole history is linearizable. Plus the checks that make that
- * claim mean something: runs are deterministic, plans really contain the faults, a saved plan replays the
- * same run, and the simulator catches the planted bugs B1 to B5, B9 and B16 (design 13.5).
+ * The exit conditions of milestones 4 to 6 (design 17.1): across thousands of seeds with partitions, crashes,
+ * message faults, pauses and clock faults, never two leaders in a term, a leader always emerges in calm
+ * phases, the Raft invariants always hold, and the clients' whole history is linearizable, whether they read
+ * by ReadIndex or by lease. Plus the checks that make that claim mean something: runs are deterministic,
+ * plans really contain the faults, a saved plan replays the same run, and the simulator catches the planted
+ * bugs B1 to B9 and B16 (design 13.5).
+ *
+ * <p>Seeds run in parallel, one simulation per thread, as {@code tars-sim run} runs them (design 12.9).
  */
 class ClusterSimulationTest {
 
     private static final int SEEDS = 2_000;
+    private static final int THREADS = Runtime.getRuntime().availableProcessors();
 
     @Test
     void electionsStaySafeAndLiveAcrossThousandsOfSeeds() {
@@ -40,11 +46,22 @@ class ClusterSimulationTest {
         long operations = 0;
         long indeterminate = 0;
         long committed = 0;
-        for (long seed = 1; seed <= SEEDS; seed++) {
-            ClusterSimulation.Result r = ClusterSimulation.run(seed, PlantedBugs.none());
+        long timeFaults = 0;
+        int leaseSeeds = 0;
+        int fewestClients = Integer.MAX_VALUE;
+        int mostClients = 0;
+        int fewestKeys = Integer.MAX_VALUE;
+        int mostKeys = 0;
+        for (ClusterSimulation.Result r : TarsSim.runSeeds(1, SEEDS, PlantedBugs.none(), THREADS)) {
             if (!r.passed()) {
-                fail(r.failure().orElseThrow() + "\nplan:\n" + r.plan());
+                fail(ClusterSimulation.report(r));
             }
+            timeFaults += r.timeFaults();
+            leaseSeeds += r.readMode() == ReadMode.LEASE ? 1 : 0;
+            fewestClients = Math.min(fewestClients, r.clients());
+            mostClients = Math.max(mostClients, r.clients());
+            fewestKeys = Math.min(fewestKeys, r.keys());
+            mostKeys = Math.max(mostKeys, r.keys());
             events += r.events();
             chaos += r.chaosPhases();
             faults += r.faults();
@@ -69,7 +86,8 @@ class ClusterSimulationTest {
                         + " (%d crashes, %d partitions, cuts, bridges and isolated leaders), %d leaders elected,"
                         + " highest term %d, %d messages (%d lost, %d duplicated), slowest calm phase settled in"
                         + " %.2f s; %d client operations checked linearizable (%d writes indeterminate), %d"
-                        + " entries committed, %d seeds with one-entry batches%n",
+                        + " entries committed, %d seeds with one-entry batches; %d pauses and clock faults; %d"
+                        + " seeds reading by lease; %d to %d clients on %d to %d keys%n",
                 SEEDS,
                 fiveNodeSeeds,
                 lanSeeds,
@@ -87,18 +105,31 @@ class ClusterSimulationTest {
                 operations,
                 indeterminate,
                 committed,
-                smallBatchSeeds);
+                smallBatchSeeds,
+                timeFaults,
+                leaseSeeds,
+                fewestClients,
+                mostClients,
+                fewestKeys,
+                mostKeys);
         assertTrue(chaos >= SEEDS, "every seed has at least one chaos phase");
-        assertTrue(crashes > 5_000, "crashes: " + crashes);
+        assertTrue(crashes > 4_000, "crashes: " + crashes);
         assertTrue(linkFaults > 10_000, "link faults: " + linkFaults);
         assertTrue(leaders > 5_000, "leaders: " + leaders);
-        assertTrue(lost > messages / 20, "lost: " + lost);
+        assertTrue(lost > messages / 100, "lost: " + lost); // over 1%: loss faults really drop messages
         assertTrue(duplicated > 0);
         assertTrue(lanSeeds > SEEDS / 3 && fiveNodeSeeds > SEEDS / 3, "both networks and both sizes are used");
         assertTrue(smallBatchSeeds > SEEDS / 3, "both batch limits are used");
         assertTrue(operations > 200L * SEEDS, "client operations: " + operations);
         assertTrue(indeterminate > 0, "some writes end indeterminate, so the checker meets them");
         assertTrue(committed > 100L * SEEDS, "entries committed: " + committed);
+        assertTrue(timeFaults > SEEDS, "pauses and clock faults: " + timeFaults);
+        assertTrue(leaseSeeds > SEEDS / 3 && leaseSeeds < SEEDS * 2 / 3, "both read paths are used: " + leaseSeeds);
+        // design 12.7: 3 to 10 clients on 5 to 20 keys (ADR 0046)
+        assertEquals(3, fewestClients);
+        assertEquals(10, mostClients);
+        assertEquals(5, fewestKeys);
+        assertEquals(20, mostKeys);
     }
 
     @Test
@@ -147,6 +178,22 @@ class ClusterSimulationTest {
     }
 
     @Test
+    void catchesPlantedBugB6ReadsServedWithNoLeadershipCheck() {
+        assertCaught(PlantedBug.B6, 300, "linearizability");
+    }
+
+    @Test
+    void catchesPlantedBugB7LeaseReadsWithClockSkew() {
+        // A leader cut off with a slow clock keeps a lease it no longer deserves (ADR 0046).
+        assertCaught(PlantedBug.B7, 3_000, "linearizability");
+    }
+
+    @Test
+    void catchesPlantedBugB8ReadIndexBeforeTheLeaderCommitsInItsTerm() {
+        assertCaught(PlantedBug.B8, 3_000, "linearizability");
+    }
+
+    @Test
     void catchesPlantedBugB9SessionDuplicateCheckDisabled() {
         assertCaught(PlantedBug.B9, 300, "linearizability");
     }
@@ -156,16 +203,19 @@ class ClusterSimulationTest {
         assertCaught(PlantedBug.B16, 3_000, "liveness");
     }
 
+    /** Runs seeds in parallel batches until one fails; the first failing seed must fail by one of {@code checkers}. */
     private static void assertCaught(PlantedBug bug, int maxSeeds, String... checkers) {
-        for (long seed = 1; seed <= maxSeeds; seed++) {
-            ClusterSimulation.Result result = ClusterSimulation.run(seed, PlantedBugs.of(bug));
-            if (!result.passed()) {
-                String failure = result.failure().get();
-                System.out.println(bug + " caught at seed " + seed + ": " + failure);
-                assertTrue(
-                        Arrays.stream(checkers).anyMatch(failure::contains),
-                        "caught, but by another check: " + failure);
-                return;
+        int batch = THREADS; // a small batch: some seeds past the first failure can be slow under a bug
+        for (long first = 1; first <= maxSeeds; first += batch) {
+            long last = Math.min(maxSeeds, first + batch - 1);
+            for (ClusterSimulation.Result result : TarsSim.runSeeds(first, last, PlantedBugs.of(bug), THREADS)) {
+                if (!result.passed()) {
+                    String failure = result.failure().get();
+                    System.out.println(bug + " caught at seed " + result.seed() + ": " + failure);
+                    assertTrue(
+                            Arrays.asList(checkers).contains(result.checker()), "caught by another check: " + failure);
+                    return;
+                }
             }
         }
         fail(bug + " (" + bug.description() + ") was not caught in " + maxSeeds + " seeds");

@@ -3,6 +3,7 @@ package io.tarsdb.raft;
 import io.tarsdb.common.Bytes;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.common.protocol.ReadMode;
 import io.tarsdb.env.RandomSource;
 import io.tarsdb.log.LogRecord;
 import io.tarsdb.raft.Message.AppendEntries;
@@ -20,7 +21,7 @@ import java.util.TreeSet;
  * the node must do, but performs no I/O itself. The same code runs in the simulator and in a real node.
  *
  * <p>It covers elections with PreVote (design 8.4), log replication (8.5), the commit rule (8.6),
- * CheckQuorum (8.7) and ReadIndex (9.3).
+ * CheckQuorum (8.7), ReadIndex (9.3) and lease reads (9.4).
  *
  * <p>Usage: call {@link #step} for each input; then {@link #takeReady} and do what it says, in order:
  * append {@code toPersist}, send {@code sendNow}, send {@code sendAfterSync} once everything appended so
@@ -69,6 +70,10 @@ public final class RaftCore {
     private final TreeMap<Integer, Long> echoedContext = new TreeMap<>(); // newest round each peer echoed
     private final List<Long> readsWaitingForTerm = new ArrayList<>(); // design 9.3, step 1
     private final List<PendingRead> pendingReads = new ArrayList<>(); // in arrival order
+    private final TreeMap<Long, Long> roundSentAt = new TreeMap<>(); // round -> clock when first sent, this term
+    private boolean hasLease; // a majority has confirmed a round of this term
+    private long leaseStart; // the clock when the newest confirmed round was sent
+    private long now; // the node's clock, as of the latest input that carried it (ADR 0046)
 
     // The next Ready.
     private boolean hardStateChanged; // one HARD_STATE record per Ready carries the latest values
@@ -120,8 +125,10 @@ public final class RaftCore {
         this.appliedIndex = appliedIndex;
         // Anything applied was committed; the recorded commit index may lag (ADR 0040).
         this.commitIndex = Math.min(Math.max(recovered.hardState().commitIndex(), appliedIndex), lastIndex());
-        // A node that has just started has heard from no leader: it may grant pre-votes at once.
-        this.leaderContactElapsed = options.electionTicksMin();
+        // A node that has just started may have confirmed a leader's lease just before it crashed, so it waits
+        // a full minimum election timeout before granting pre-votes, as if it had just heard from a leader
+        // (ADR 0046). Before milestone 6 it granted them at once.
+        this.leaderContactElapsed = 0;
         resetElectionTimer();
     }
 
@@ -130,11 +137,17 @@ public final class RaftCore {
     /** Takes one input (design 5.6). */
     public void step(Input input) {
         switch (input) {
-            case Input.Tick _ -> tick();
+            case Input.Tick tick -> {
+                advanceClock(tick.nowNanos());
+                tick();
+            }
             case Input.Receive receive -> receive(receive.from(), receive.message());
             case Input.Propose propose -> propose(propose.command());
             case Input.LogSynced synced -> logSynced(synced.index());
-            case Input.ReadRequest read -> readRequest(read.readId());
+            case Input.ReadRequest read -> {
+                advanceClock(read.nowNanos());
+                readRequest(read.readId(), read.mode());
+            }
         }
     }
 
@@ -160,6 +173,10 @@ public final class RaftCore {
         sendNow.clear();
         readsReady.clear();
         return ready;
+    }
+
+    private void advanceClock(long nanos) {
+        now = Math.max(now, nanos);
     }
 
     private void tick() {
@@ -326,6 +343,9 @@ public final class RaftCore {
         nextIndex.clear();
         matchIndex.clear();
         echoedContext.clear();
+        roundSentAt.clear();
+        hasLease = false;
+        leaseStart = Long.MIN_VALUE;
         for (int peer : peers) {
             nextIndex.put(peer, lastIndex() + 1);
             matchIndex.put(peer, 0L);
@@ -347,6 +367,7 @@ public final class RaftCore {
         // Reads waiting on this node's leadership can no longer be answered here; the node tells clients.
         readsWaitingForTerm.clear();
         pendingReads.clear();
+        hasLease = false;
         resetElectionTimer();
     }
 
@@ -365,6 +386,10 @@ public final class RaftCore {
     /** A heartbeat to every follower; to a follower that is behind, it carries entries (design 8.9). */
     private void broadcastAppend() {
         heartbeatElapsed = 0;
+        // Every heartbeat is a new round, so echoes keep the lease fresh (design 9.3, 9.4). The time noted is
+        // the latest the core knows, never later than the real send, so a lease never starts too late.
+        readContext++;
+        roundSentAt.put(readContext, now);
         for (int peer : peers) {
             sendAppend(peer);
         }
@@ -402,6 +427,7 @@ public final class RaftCore {
         heardFrom.add(from);
         // design 9.3, step 4: any answer in this term shows the follower still knows this node as leader
         echoedContext.merge(from, reply.readContext(), Math::max);
+        renewLease();
         if (reply.success()) {
             // Replies can arrive out of order: keep the larger match (design 8.5).
             long match = Math.max(matchIndex.get(from), reply.matchIndex());
@@ -532,17 +558,36 @@ public final class RaftCore {
         heardFrom.clear();
     }
 
-    // ---- ReadIndex (design 9.3; built in milestone 5, ADR 0045) ----
+    // ---- ReadIndex (design 9.3; built in milestone 5, ADR 0045) and leases (9.4, ADR 0046) ----
 
-    private void readRequest(long readId) {
+    private void readRequest(long readId, ReadMode mode) {
         if (role != Role.LEADER) {
             throw new IllegalStateException("only a leader serves reads; node " + id + " is " + role);
         }
-        if (!committedInThisTerm()) {
+        if (!committedInThisTerm() && !bugs.isOn(PlantedBug.B8)) {
             readsWaitingForTerm.add(readId); // step 1: the no-op is not committed yet
+            return; // B8 skips this wait, so the read index may miss entries earlier leaders committed
+        }
+        if (mode == ReadMode.LEASE && leaseValid()) {
+            // No round needed: a majority confirmed this leader recently enough that no other can exist yet.
+            pendingReads.add(new PendingRead(readId, commitIndex, 0));
             return;
         }
-        startRead(readId);
+        startRead(readId); // ReadIndex; also a lease read whose lease has run out
+    }
+
+    private boolean leaseValid() {
+        return hasLease && now - leaseStart < options.leaseNanos();
+    }
+
+    /** The newest round a majority has echoed starts the lease from when that round was sent. */
+    private void renewLease() {
+        var sent = roundSentAt.floorEntry(confirmedContext());
+        if (sent != null) {
+            hasLease = true;
+            leaseStart = Math.max(leaseStart, sent.getValue());
+            roundSentAt.headMap(sent.getKey(), false).clear(); // older rounds can no longer start a newer lease
+        }
     }
 
     /** Step 1: until it has committed an entry of its own term, a leader's commit index may lag reality. */
@@ -573,8 +618,7 @@ public final class RaftCore {
     }
 
     private void startReadRound() {
-        readContext++;
-        broadcastAppend();
+        broadcastAppend(); // a new round
     }
 
     /**

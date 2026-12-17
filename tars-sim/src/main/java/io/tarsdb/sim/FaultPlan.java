@@ -27,6 +27,10 @@ import java.util.TreeSet;
  *   at 4.000s slow 1 -> 3 x100 for 2.000s      messages from 1 to 3 take 100 times longer
  *   at 5.000s loss 0.200 for 3.000s            each message is lost with probability 0.2
  *   at 6.000s crash 3 restart-after 0.800s     node 3 crashes, and restarts 0.8 s later
+ *   at 6.500s pause 2 for 1.200s               node 2 freezes; what came due runs when it wakes
+ *   at 7.000s clock 1 x1.050 for 2.000s        node 1's clock runs 5% fast
+ *   at 7.200s clock-leader x0.400 for 9.000s   while it lasts, any node that leads has its clock at 0.4
+ *   at 7.500s clock-jump 3 +1.500s             node 3's clock leaps 1.5 s forward
  * calm
  * </pre>
  *
@@ -195,6 +199,71 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             }
         }
 
+        /**
+         * The node freezes: it handles nothing until the pause ends, then catches up on what came due
+         * (design 12.5: garbage-collection and virtual-machine freezes). It wakes with stale beliefs.
+         */
+        record Pause(int node, long durationNanos) implements Fault {
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of(node);
+            }
+        }
+
+        /**
+         * The node's clock runs at {@code rate} times real time (design 12.5: clock skew). Its timers fire
+         * early or late; lease reads stay safe only while the rate is within {@code RaftOptions.MAX_CLOCK_DRIFT}
+         * of 1.
+         */
+        record ClockSkew(int node, double rate, long durationNanos) implements Fault {
+
+            public ClockSkew {
+                if (!(rate > 0)) {
+                    throw new IllegalArgumentException("a clock rate must be positive: " + rate);
+                }
+            }
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of(node);
+            }
+        }
+
+        /**
+         * While this lasts, every node that believes it leads runs on a clock at {@code rate}, as
+         * {@link Churn} follows leadership. A slow leader's clock is what makes a lease outlast its leadership
+         * (ADR 0046).
+         */
+        record ClockSkewLeader(double rate, long durationNanos) implements Fault {
+
+            public ClockSkewLeader {
+                if (!(rate > 0)) {
+                    throw new IllegalArgumentException("a clock rate must be positive: " + rate);
+                }
+            }
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of();
+            }
+        }
+
+        /** The node's clock leaps forward (design 12.5: clock jump): every timer due meanwhile fires at once. */
+        record ClockJump(int node, long jumpNanos) implements Fault {
+
+            public ClockJump {
+                if (jumpNanos <= 0) {
+                    throw new IllegalArgumentException("a clock jump must be forward: " + jumpNanos);
+                }
+            }
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of(node);
+            }
+        }
+
         /** The node crashes: its memory is lost and its disk keeps only what a crash leaves (design 12.4). */
         record Crash(int node, long restartAfterNanos) implements Fault {
 
@@ -244,6 +313,12 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             case Fault.Loss l ->
                 String.format(Locale.ROOT, "loss %.3f for %s", l.probability(), seconds(l.durationNanos()));
             case Fault.Crash c -> "crash " + c.node() + " restart-after " + seconds(c.restartAfterNanos());
+            case Fault.Pause p -> "pause " + p.node() + " for " + seconds(p.durationNanos());
+            case Fault.ClockSkew k ->
+                String.format(Locale.ROOT, "clock %d x%.3f for %s", k.node(), k.rate(), seconds(k.durationNanos()));
+            case Fault.ClockJump j -> "clock-jump " + j.node() + " +" + seconds(j.jumpNanos());
+            case Fault.ClockSkewLeader k ->
+                String.format(Locale.ROOT, "clock-leader x%.3f for %s", k.rate(), seconds(k.durationNanos()));
         };
     }
 
@@ -361,17 +436,62 @@ public record FaultPlan(int nodes, List<Phase> phases) {
                 expectLength(w, 6);
                 yield new Fault.Crash(Integer.parseInt(w[3]), parseSeconds(w[5]));
             }
+            case "pause" -> {
+                expect(w, 4, "for");
+                expectLength(w, 6);
+                yield new Fault.Pause(Integer.parseInt(w[3]), parseSeconds(w[5]));
+            }
+            case "clock" -> {
+                if (!w[4].startsWith("x")) {
+                    throw new IllegalArgumentException("expected a rate like x1.050");
+                }
+                expect(w, 5, "for");
+                expectLength(w, 7);
+                yield new Fault.ClockSkew(
+                        Integer.parseInt(w[3]), Double.parseDouble(w[4].substring(1)), parseSeconds(w[6]));
+            }
+            case "clock-leader" -> {
+                if (!w[3].startsWith("x")) {
+                    throw new IllegalArgumentException("expected a rate like x0.400");
+                }
+                expect(w, 4, "for");
+                expectLength(w, 6);
+                yield new Fault.ClockSkewLeader(Double.parseDouble(w[3].substring(1)), parseSeconds(w[5]));
+            }
+            case "clock-jump" -> {
+                if (!w[4].startsWith("+")) {
+                    throw new IllegalArgumentException("expected a jump like +1.500s");
+                }
+                expectLength(w, 5);
+                yield new Fault.ClockJump(Integer.parseInt(w[3]), parseSeconds(w[4].substring(1)));
+            }
             default -> throw new IllegalArgumentException("unknown fault '" + kind + "'");
         };
     }
 
     // ---- Generation from a seed (design 12.2, stage 2) ----
 
+    /** How badly the plan's clocks may behave. */
+    public enum Clocks {
+        /**
+         * Skew within {@code RaftOptions.MAX_CLOCK_DRIFT} (rates 0.900 to 1.100) and no jumps: what lease reads
+         * assume (ADR 0046).
+         */
+        WELL_BEHAVED,
+        /** Rates from 0.25 to 4 and forward jumps up to 5 s: safety must not depend on time (design 12.5). */
+        WILD
+    }
+
+    /** A plan whose clocks may behave as badly as Raft allows. */
+    public static FaultPlan generate(RandomSource random) {
+        return generate(random, Clocks.WILD);
+    }
+
     /**
      * A plan drawn from {@code random}: 3 or 5 nodes, one to three chaos phases of 3 to 15 seconds each
      * followed by calm, with a fault intensity drawn per plan.
      */
-    public static FaultPlan generate(RandomSource random) {
+    public static FaultPlan generate(RandomSource random, Clocks clocks) {
         int nodes = random.chance(0.5) ? 3 : 5;
         double faultsPerSecond = 0.2 + random.nextDouble() * 1.3;
         List<Phase> phases = new ArrayList<>();
@@ -381,7 +501,8 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             int count = (int) Math.round(faultsPerSecond * duration / 1e9);
             List<Timed> faults = new ArrayList<>();
             for (int i = 0; i < count; i++) {
-                faults.add(new Timed(millis(random.nextLong(duration / 1_000_000)), randomFault(random, nodes)));
+                faults.add(
+                        new Timed(millis(random.nextLong(duration / 1_000_000)), randomFault(random, nodes, clocks)));
             }
             faults.sort((a, b) -> Long.compare(a.atNanos(), b.atNanos()));
             phases.add(new Phase.Chaos(duration, faults));
@@ -390,11 +511,12 @@ public record FaultPlan(int nodes, List<Phase> phases) {
         return new FaultPlan(nodes, phases);
     }
 
-    private static Fault randomFault(RandomSource random, int nodes) {
+    private static Fault randomFault(RandomSource random, int nodes, Clocks clocks) {
         long duration = millis(random.nextLongBetween(200, 5_000));
         int a = 1 + random.nextInt(nodes);
         int b = 1 + (a + random.nextInt(nodes - 1)) % nodes; // a different node
-        return switch (random.nextInt(12)) {
+        boolean wild = clocks == Clocks.WILD;
+        return switch (random.nextInt(17)) {
             case 0, 1 -> {
                 List<Integer> left = new ArrayList<>();
                 List<Integer> right = new ArrayList<>();
@@ -430,8 +552,39 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             case 6 -> new Fault.Loss((50 + random.nextInt(451)) / 1000.0, duration);
             // longer than other faults: the damage needs several leaders in a row (ADR 0044)
             case 7, 8 -> new Fault.Churn(millis(random.nextLongBetween(5_000, 20_000)));
+            case 9 -> new Fault.Pause(a, duration);
+            // whole thousandths, as the text form holds them
+            case 10 ->
+                new Fault.ClockSkew(a, wild ? wildRate(random) : random.nextLongBetween(900, 1_100) / 1000.0, duration);
+            case 11 ->
+                wild
+                        ? new Fault.ClockJump(a, millis(random.nextLongBetween(100, 5_000)))
+                        : new Fault.ClockSkew(a, random.nextLongBetween(900, 1_100) / 1000.0, duration);
+            // long, like churn: the damage needs the leader cut off while its clock is wrong (ADR 0046)
+            case 12, 13 ->
+                new Fault.ClockSkewLeader(
+                        wild ? slowRate(random) : random.nextLongBetween(900, 1_100) / 1000.0,
+                        millis(random.nextLongBetween(5_000, 20_000)));
             default -> new Fault.Crash(a, millis(random.nextLongBetween(100, 5_000)));
         };
+    }
+
+    /**
+     * A rate from 0.25 to 4, even on a log scale, so a clock is as likely to run at half speed as at double
+     * (ADR 0046); in whole thousandths, as the text form holds them.
+     */
+    private static double wildRate(RandomSource random) {
+        double rate = Math.exp(Math.log(0.25) + random.nextDouble() * Math.log(16));
+        return Math.max(250, Math.min(4_000, Math.round(rate * 1000))) / 1000.0;
+    }
+
+    /**
+     * A rate from 0.25 to 1, even on a log scale. A leader's clock running fast only shortens its leases; a
+     * slow one is what lets a lease outlast its leadership (ADR 0046).
+     */
+    private static double slowRate(RandomSource random) {
+        double rate = Math.exp(Math.log(0.25) * (1 - random.nextDouble()));
+        return Math.max(250, Math.min(1_000, Math.round(rate * 1000))) / 1000.0;
     }
 
     // ---- Small helpers ----

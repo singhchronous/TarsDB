@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.tarsdb.common.Bytes;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.common.protocol.ReadMode;
 import io.tarsdb.env.RandomSource;
 import io.tarsdb.raft.Message.AppendEntries;
 import io.tarsdb.raft.Message.RequestVote;
@@ -43,6 +44,7 @@ class RaftCoreTest {
         final ArrayDeque<Object[]> inFlight = new ArrayDeque<>(); // {from, Outbound}
         final TreeSet<String> cut = new TreeSet<>(); // "a>b": messages from a to b are lost
         final List<Message> sent = new ArrayList<>();
+        long now; // every node's clock, in nanoseconds: one tick per tick()
 
         Cluster(int size, PlantedBugs bugs) {
             List<Integer> members = new ArrayList<>();
@@ -69,8 +71,9 @@ class RaftCoreTest {
 
         /** One tick on every node, then deliver until quiet. */
         void tick() {
+            now += RaftOptions.TICK_NANOS;
             for (RaftCore core : cores.values()) {
-                core.step(new Input.Tick());
+                core.step(new Input.Tick(now));
                 collect(core);
             }
             deliver();
@@ -218,6 +221,10 @@ class RaftCoreTest {
         List<Integer> members = List.of(1, 2, 3);
         RaftCore peer =
                 new RaftCore(2, members, OPTIONS, RaftRecords.Recovered.empty(), 0, random(2), PlantedBugs.none());
+        for (int i = 1; i <= OPTIONS.electionTicksMin(); i++) {
+            peer.step(new Input.Tick(i * RaftOptions.TICK_NANOS)); // a new node first waits (ADR 0046)
+        }
+        peer.takeReady();
         peer.step(new Input.Receive(1, new RequestVote(7, 1, 0, 0, true)));
         Ready ready = peer.takeReady();
         assertEquals(0, peer.term());
@@ -323,7 +330,7 @@ class RaftCoreTest {
                     random(1),
                     b2 ? PlantedBugs.of(PlantedBug.B2) : PlantedBugs.none());
             for (int i = 0; i < OPTIONS.electionTicksMax(); i++) {
-                leader.step(new Input.Tick());
+                leader.step(new Input.Tick(i * RaftOptions.TICK_NANOS));
             }
             leader.step(new Input.Receive(2, new RequestVoteReply(4, true, true)));
             leader.step(new Input.Receive(2, new RequestVoteReply(4, true, false)));
@@ -342,16 +349,65 @@ class RaftCoreTest {
         Cluster cluster = new Cluster(3, PlantedBugs.none());
         cluster.ticks(OPTIONS.electionTicksMax() + 5);
         RaftCore leader = cluster.leaders().getFirst();
-        leader.step(new Input.ReadRequest(7));
+        leader.step(new Input.ReadRequest(7, ReadMode.READ_INDEX, cluster.now));
         cluster.collect(leader);
         cluster.deliver();
         assertEquals(List.of(7L), cluster.readsReady.get(leader.id()));
 
         cluster.isolate(leader.id());
-        leader.step(new Input.ReadRequest(8));
+        leader.step(new Input.ReadRequest(8, ReadMode.READ_INDEX, cluster.now));
         cluster.collect(leader);
         cluster.ticks(OPTIONS.electionTicksMin()); // heartbeats retry the round, but no one answers
         assertEquals(List.of(7L), cluster.readsReady.get(leader.id()));
+    }
+
+    // ---- Leases (design 9.4, ADR 0046) ----
+
+    @Test
+    void aLeaseReadNeedsNoRoundWhileAMajorityConfirmedTheLeaderRecently() {
+        Cluster cluster = new Cluster(3, PlantedBugs.none());
+        cluster.ticks(OPTIONS.electionTicksMax() + 10);
+        RaftCore leader = cluster.leaders().getFirst();
+        leader.step(new Input.ReadRequest(7, ReadMode.LEASE, cluster.now));
+        Ready ready = leader.takeReady();
+        assertEquals(List.of(new ReadGrant(7)), ready.readsReady(), "answered at once");
+        assertTrue(ready.sendNow().isEmpty(), "no heartbeat round: " + ready.sendNow());
+    }
+
+    @Test
+    void aLeaseRunsOutBeforeAnyoneElseCanBeElected() {
+        Cluster cluster = new Cluster(3, PlantedBugs.none());
+        cluster.ticks(OPTIONS.electionTicksMax() + 10);
+        RaftCore leader = cluster.leaders().getFirst();
+        cluster.isolate(leader.id());
+        int leaseTicks = (int) (OPTIONS.leaseNanos() / RaftOptions.TICK_NANOS);
+        assertTrue(leaseTicks < OPTIONS.electionTicksMin() - 2, "lease ticks: " + leaseTicks);
+        cluster.ticks(leaseTicks + 1);
+        assertEquals(Role.LEADER, leader.role(), "CheckQuorum has not stepped it down yet");
+        leader.step(new Input.ReadRequest(8, ReadMode.LEASE, cluster.now));
+        cluster.collect(leader);
+        cluster.ticks(5);
+        assertEquals(null, cluster.readsReady.get(leader.id()), "an expired lease falls back to ReadIndex");
+        // The others still refuse pre-votes: no new leader exists while the lease could have been valid.
+        for (RaftCore core : cluster.cores.values()) {
+            if (core != leader) {
+                assertEquals(leader.term(), core.term());
+            }
+        }
+    }
+
+    @Test
+    void aNodeThatHasJustStartedWaitsBeforeGrantingAPreVote() {
+        RaftCore fresh = new RaftCore(
+                2, List.of(1, 2, 3), OPTIONS, RaftRecords.Recovered.empty(), 0, random(2), PlantedBugs.none());
+        fresh.step(new Input.Receive(1, new Message.RequestVote(1, 1, 0, 0, true)));
+        assertFalse(granted(fresh.takeReady()), "it may have confirmed a lease just before it crashed");
+        for (int i = 1; i <= OPTIONS.electionTicksMin(); i++) {
+            fresh.step(new Input.Tick(i * RaftOptions.TICK_NANOS));
+            fresh.takeReady();
+        }
+        fresh.step(new Input.Receive(1, new Message.RequestVote(1, 1, 0, 0, true)));
+        assertTrue(granted(fresh.takeReady()));
     }
 
     private static boolean granted(Ready ready) {

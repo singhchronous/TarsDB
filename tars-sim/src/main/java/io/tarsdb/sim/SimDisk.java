@@ -107,11 +107,18 @@ public final class SimDisk implements Storage {
     private long generation; // increases at every crash; handles from before it stop working
     private long crashCountdown; // 0 = no crash planned
     private long operations;
+    private final String name; // starts every trace step
 
     public SimDisk(RandomSource random, Faults faults, Trace trace) {
+        this(random, faults, trace, "");
+    }
+
+    /** A disk whose trace steps start with {@code name}, such as "disk 3: ", to tell machines apart. */
+    public SimDisk(RandomSource random, Faults faults, Trace trace, String name) {
         this.random = random;
         this.faults = faults;
         this.trace = trace;
+        this.name = name;
     }
 
     // ---- Fault control -----------------------------------------------------------------------------------
@@ -150,7 +157,7 @@ public final class SimDisk implements Storage {
             dir.durable = survived;
             dir.current = new TreeMap<>(survived);
             dir.pending.clear();
-            trace.record("crash dir kept " + keep);
+            trace.record(name + "crash dir kept " + keep);
         }
     }
 
@@ -177,7 +184,7 @@ public final class SimDisk implements Storage {
         inode.current = survived.clone();
         inode.currentLength = survived.length;
         inode.pending.clear();
-        trace.record("crash inode " + inode.id + " kept " + keep + " length " + survived.length);
+        trace.record(name + "crash inode " + inode.id + " kept " + keep + " length " + survived.length);
     }
 
     /** Flips one bit of a file's durable (and current) contents: silent corruption for checksums to catch. */
@@ -188,7 +195,7 @@ public final class SimDisk implements Storage {
         }
         inode.durable[(int) byteOffset] ^= (byte) (1 << bit);
         inode.current[(int) byteOffset] ^= (byte) (1 << bit);
-        trace.record("flip " + path + " " + byteOffset + " " + bit);
+        trace.record(name + "flip " + path + " " + byteOffset + " " + bit);
     }
 
     /**
@@ -232,13 +239,13 @@ public final class SimDisk implements Storage {
 
     @Override
     public WritableFile openAppend(String path) throws IOException {
-        trace.record("openAppend " + path);
+        trace.record(name + "openAppend " + path);
         return new SimWritableFile(path, file(path), generation);
     }
 
     @Override
     public ReadableFile openRead(String path) throws IOException {
-        trace.record("openRead " + path);
+        trace.record(name + "openRead " + path);
         return new SimReadableFile(file(path), generation);
     }
 
@@ -381,7 +388,7 @@ public final class SimDisk implements Storage {
                 // list of work, so they will never be written, though reads still see them (design 7.7).
                 inode.pending.clear();
                 syncFailuresInjected++;
-                trace.record("sync failed " + path);
+                trace.record(name + "sync failed " + path);
                 throw new IOException("simulated fsync failure: " + path);
             }
             for (FileOp op : inode.pending) {
@@ -458,7 +465,7 @@ public final class SimDisk implements Storage {
     /** Counts a disk operation that changes something, and crashes first if one is planned here. */
     private void mutation(String description) {
         operations++;
-        trace.record(description);
+        trace.record(name + description);
         if (crashCountdown > 0 && --crashCountdown == 0) {
             throw new SimulatedCrash("before disk operation " + operations + " (" + description + ")");
         }

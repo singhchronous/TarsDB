@@ -2,9 +2,11 @@ package io.tarsdb.node;
 
 import io.tarsdb.common.Bytes;
 import io.tarsdb.common.DecodeException;
+import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
 import io.tarsdb.common.protocol.ClientCodec;
 import io.tarsdb.common.protocol.ClientRequest;
+import io.tarsdb.common.protocol.ReadMode;
 import io.tarsdb.common.protocol.Result;
 import io.tarsdb.env.Env;
 import io.tarsdb.env.Network;
@@ -88,6 +90,8 @@ public final class RaftNode implements DurableLog.Listener {
     private record PendingRead(Network.Endpoint client, long requestId, Bytes key) {}
 
     private final Env env;
+    private final int maxCatchUpTicks; // more ticks than an election timeout change nothing more
+    private final PlantedBugs bugs;
     private final RaftCore core;
     private final DurableLog log;
     private final LsmEngine engine;
@@ -100,6 +104,7 @@ public final class RaftNode implements DurableLog.Listener {
     private long nextReadId = 1;
     private HardState durableHardState;
     private Timers.Cancellable tickTimer;
+    private long lastTickNanos; // the clock reading the last tick stands for
     private Optional<Exception> failure = Optional.empty();
     private Optional<Observer> observer = Optional.empty();
 
@@ -109,8 +114,13 @@ public final class RaftNode implements DurableLog.Listener {
             DurableLog log,
             LsmEngine engine,
             StateMachine stateMachine,
-            HardState durableHardState) {
+            HardState durableHardState,
+            int maxCatchUpTicks,
+            PlantedBugs bugs) {
         this.env = env;
+        this.maxCatchUpTicks = maxCatchUpTicks;
+        this.bugs = bugs;
+        this.lastTickNanos = env.clock().nanoTime();
         this.core = core;
         this.log = log;
         this.engine = engine;
@@ -135,7 +145,15 @@ public final class RaftNode implements DurableLog.Listener {
         RaftRecords.Recovered recovered = replay.result();
         RaftCore core =
                 new RaftCore(id, members, options.raft(), recovered, stateMachine.appliedIndex(), env.random(), bugs);
-        RaftNode node = new RaftNode(env, core, log, engine, stateMachine, recovered.hardState());
+        RaftNode node = new RaftNode(
+                env,
+                core,
+                log,
+                engine,
+                stateMachine,
+                recovered.hardState(),
+                options.raft().electionTicksMax() + 1,
+                bugs);
         log.setListener(node);
         engine.setListener(new LsmEngine.Listener() {
             @Override
@@ -157,10 +175,24 @@ public final class RaftNode implements DurableLog.Listener {
         this.observer = Optional.of(observer);
     }
 
+    /**
+     * design 8.2: one tick per 20 ms of the node's clock. Ticks are counted from the clock, not from timer
+     * firings, so a node that was paused, or whose clock jumped, catches up on every tick it missed at once,
+     * as a real node reading its clock would (ADR 0046).
+     */
     private void scheduleTick() {
-        tickTimer = env.timers().schedule(RaftOptions.TICK_NANOS, () -> {
+        long now = env.clock().nanoTime();
+        long due = lastTickNanos + RaftOptions.TICK_NANOS;
+        tickTimer = env.timers().schedule(Math.max(1, due - now), () -> {
+            long at = env.clock().nanoTime();
+            long missed = (at - lastTickNanos) / RaftOptions.TICK_NANOS;
+            // More than a maximum election timeout's worth changes nothing more, so the catch-up is capped.
+            long ticks = Math.min(missed, maxCatchUpTicks);
+            lastTickNanos += missed * RaftOptions.TICK_NANOS;
+            for (long i = 0; i < ticks && failure.isEmpty(); i++) {
+                step(new Input.Tick(at));
+            }
             scheduleTick();
-            step(new Input.Tick());
         });
     }
 
@@ -181,6 +213,15 @@ public final class RaftNode implements DurableLog.Listener {
     // ---- Clients (design 5.8, 5.9, 9) ----
 
     private void onClientRequest(Network.Endpoint client, ClientRequest request) {
+        if (request instanceof ClientRequest.Get get && get.mode() == ReadMode.STALE) {
+            // design 9.4: any node answers from its own data; the client accepted that it may be old
+            if (get.key().length() > ClientRequest.MAX_KEY_BYTES) {
+                reply(client, get.requestId(), new Result.KeyTooLarge());
+            } else {
+                answerRead(client, get.requestId(), get.key());
+            }
+            return;
+        }
         if (core.role() != Role.LEADER) {
             reply(client, request.requestId(), new Result.NotLeader(core.leaderId()));
             return;
@@ -191,9 +232,15 @@ public final class RaftNode implements DurableLog.Listener {
             return;
         }
         if (request instanceof ClientRequest.Get get) {
+            ReadMode mode = get.mode();
+            if (mode == ReadMode.UNSAFE_LOCAL || (mode == ReadMode.READ_INDEX && bugs.isOn(PlantedBug.B6))) {
+                // design 9.4; B6 serves ReadIndex reads this way too: no check that this node still leads
+                answerRead(client, get.requestId(), get.key());
+                return;
+            }
             long readId = nextReadId++;
             pendingReads.put(readId, new PendingRead(client, get.requestId(), get.key()));
-            step(new Input.ReadRequest(readId));
+            step(new Input.ReadRequest(readId, mode, env.clock().nanoTime()));
             return;
         }
         // design 5.8, step 3: the entry goes at the end of the leader's log, in its term
@@ -309,14 +356,19 @@ public final class RaftNode implements DurableLog.Listener {
                 PendingRead read = pendingReads.remove(grant.readId());
                 if (read != null) {
                     // design 9.3, step 6: everything up to the read index is applied; read now
-                    Optional<Bytes> value = stateMachine.get(read.key());
-                    reply(
-                            read.client(),
-                            read.requestId(),
-                            value.isPresent() ? new Result.Ok(value) : new Result.NotFound());
+                    answerRead(read.client(), read.requestId(), read.key());
                 }
             }
         } catch (IOException | RuntimeException e) {
+            fail(e);
+        }
+    }
+
+    private void answerRead(Network.Endpoint client, long requestId, Bytes key) {
+        try {
+            Optional<Bytes> value = stateMachine.get(key);
+            reply(client, requestId, value.isPresent() ? new Result.Ok(value) : new Result.NotFound());
+        } catch (IOException e) {
             fail(e);
         }
     }

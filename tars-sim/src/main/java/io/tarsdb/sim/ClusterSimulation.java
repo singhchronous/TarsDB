@@ -2,9 +2,13 @@ package io.tarsdb.sim;
 
 import io.tarsdb.check.InvariantViolation;
 import io.tarsdb.check.LinearizabilityChecker;
+import io.tarsdb.check.Operation;
 import io.tarsdb.check.RaftInvariants;
 import io.tarsdb.common.DecodeException;
+import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.common.protocol.ReadMode;
+import io.tarsdb.env.Network;
 import io.tarsdb.env.Timers;
 import io.tarsdb.node.MessageCodec;
 import io.tarsdb.node.RaftNode;
@@ -17,10 +21,12 @@ import io.tarsdb.sim.FaultPlan.Phase;
 import io.tarsdb.storage.CompactionOptions;
 import io.tarsdb.storage.LsmEngine;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 /**
  * A whole cluster in one thread, driven by one seed (design 12): 3 or 5 nodes, each with its own simulated
@@ -67,9 +73,6 @@ public final class ClusterSimulation {
                     false),
             100);
 
-    /** Keys the clients share; few, so operations on each key overlap often. */
-    public static final int KEYS = 3;
-
     /** Search steps the linearizability checker may take per key before it reports "unknown". */
     public static final long CHECK_STEPS = 5_000_000L;
 
@@ -88,12 +91,15 @@ public final class ClusterSimulation {
      * @param failure what went wrong, if anything
      * @param lan whether the seed chose a data-centre network (0.05 to 0.5 ms) over the default 1 to 10 ms
      * @param smallBatches whether the seed chose tiny AppendEntries batches over the default 1 MiB
+     * @param readMode how the clients' reads are served: ReadIndex or leases (ADR 0046)
+     * @param keys keys the clients share
      * @param operations client operations with a definite outcome
      * @param indeterminate client writes whose outcome stayed unknown
      * @param committed the highest log index committed
      * @param faults faults applied (crashes included)
      * @param crashes node crashes
      * @param linkFaults partitions, cuts, bridges and isolated leaders
+     * @param timeFaults pauses, clock skews and clock jumps
      * @param terms the highest term any node reached
      * @param leaders terms that had a leader
      * @param slowestCalmNanos the longest any calm phase took to reach a stable leader
@@ -105,8 +111,10 @@ public final class ClusterSimulation {
             Optional<String> failure,
             boolean lan,
             boolean smallBatches,
+            ReadMode readMode,
             int nodes,
             int clients,
+            int keys,
             long operations,
             long indeterminate,
             long committed,
@@ -114,6 +122,7 @@ public final class ClusterSimulation {
             int faults,
             int crashes,
             int linkFaults,
+            int timeFaults,
             long terms,
             int leaders,
             long messages,
@@ -121,11 +130,77 @@ public final class ClusterSimulation {
             long duplicated,
             long slowestCalmNanos,
             long events,
-            long traceHash) {
+            long traceHash,
+            Optional<Failure> report) {
 
         public boolean passed() {
             return failure.isEmpty();
         }
+
+        /** The name of the check that failed, such as "leader completeness"; empty if the run passed. */
+        public String checker() {
+            return report.map(Failure::checker).orElse("");
+        }
+    }
+
+    /**
+     * What a failure report holds beyond the plan and configuration (design 13.6, ADR 0047).
+     *
+     * @param checker the check that failed, such as "linearizability" or "leader completeness"
+     * @param atNanos the virtual time of the violation
+     * @param event the number of the event after which it was found
+     * @param trace the events before it: messages, state changes, disk operations, client results. For a
+     *     linearizability failure, which is found only when the run ends, these are instead the events while
+     *     the operations that cannot be ordered ran, found by replaying the seed.
+     * @param operations for a linearizability failure, a small set of operations that cannot be ordered
+     */
+    public record Failure(String checker, long atNanos, long event, List<String> trace, List<String> operations) {
+
+        public Failure {
+            trace = List.copyOf(trace);
+            operations = List.copyOf(operations);
+        }
+    }
+
+    /** The whole failure report as text (design 13.6); empty if the run passed. */
+    public static String report(Result result) {
+        if (result.report().isEmpty()) {
+            return "";
+        }
+        Failure f = result.report().get();
+        StringBuilder out = new StringBuilder();
+        out.append("FAILED: ").append(result.failure().orElseThrow()).append('\n');
+        out.append("checker: ").append(f.checker()).append('\n');
+        out.append("seed ")
+                .append(result.seed())
+                .append(", event ")
+                .append(f.event())
+                .append(" at ")
+                .append(FaultPlan.seconds(f.atNanos()))
+                .append('\n');
+        out.append("configuration: ")
+                .append(result.nodes())
+                .append(" nodes, ")
+                .append(result.clients())
+                .append(" clients on ")
+                .append(result.keys())
+                .append(" keys, reads by ")
+                .append(result.readMode())
+                .append(", ")
+                .append(result.lan() ? "data-centre" : "default")
+                .append(" network, ")
+                .append(result.smallBatches() ? "one-entry" : "1 MiB")
+                .append(" batches\n");
+        if (!f.operations().isEmpty()) {
+            out.append("operations that cannot be ordered:\n");
+            f.operations().forEach(op -> out.append("  ").append(op).append('\n'));
+        }
+        out.append("plan:\n").append(result.plan());
+        out.append(f.operations().isEmpty() ? "last " : "while they ran, ")
+                .append(f.trace().size())
+                .append(" events:\n");
+        f.trace().forEach(line -> out.append("  ").append(line).append('\n'));
+        return out.toString();
     }
 
     /** A check failed: the run stops. */
@@ -143,36 +218,85 @@ public final class ClusterSimulation {
         final SimDisk disk;
         final SplitMix64 random;
         final SplitMix64 taskRandom;
+        final SimClock clock = new SimClock(kernel); // the machine's: it outlives the node's processes
+        final TreeMap<Integer, Double> skews = new TreeMap<>(); // fault number -> clock rate
+        int pauses; // pause faults now active
+        Optional<Double> leaderSkew = Optional.empty(); // from a clock-leader fault, while this node leads
+        String lastState = ""; // for the trace: role, term and commit index when last seen
+        Role lastRole = Role.FOLLOWER;
+        long lastTerm = -1;
         SimProcess process;
         Optional<RaftNode> raft = Optional.empty();
 
         Node(int id, SplitMix64 root) {
             this.id = id;
-            this.disk = new SimDisk(root.fork("disk " + id), SimDisk.Faults.none(), trace);
+            this.disk = new SimDisk(root.fork("disk " + id), SimDisk.Faults.none(), trace, "disk " + id + ": ");
             this.random = root.fork("node " + id);
             this.taskRandom = root.fork("tasks " + id);
         }
 
         void start() {
-            process = new SimProcess(kernel, "node " + id);
+            SimProcess started = new SimProcess(kernel, "node " + id, clock);
+            process = started;
+            Network endpoint = network.endpoint(id);
+            Network gated = new Network() {
+                @Override
+                public void send(Network.Endpoint to, byte[] message) {
+                    endpoint.send(to, message);
+                }
+
+                @Override
+                public void setReceiver(Network.Receiver receiver) {
+                    // Messages wait while the process is paused, like everything else it would do.
+                    endpoint.setReceiver((from, bytes) -> started.run(() -> receiver.onMessage(from, bytes)));
+                }
+            };
             SimEnv env = new SimEnv(
-                    kernel,
+                    clock,
                     process,
                     random,
                     disk,
-                    network.endpoint(id),
+                    gated,
                     new SimTaskRunner(process, taskRandom, MIN_TASK_NANOS, MAX_TASK_NANOS));
             try {
                 RaftNode node = RaftNode.start(env, id, members, nodeOptions, bugs);
                 node.setObserver((n, entry) -> invariants.applied(n, entry.index(), entry.term(), entry.command()));
                 raft = Optional.of(node);
             } catch (IOException | RuntimeException e) {
-                throw new CheckFailed("node " + id + " could not start from its disk: " + e);
+                throw new CheckFailed("node failure: node " + id + " could not start from its disk: " + e);
             }
+        }
+
+        void pause() {
+            pauses++;
+            process.pause();
+        }
+
+        void resume() {
+            pauses = Math.max(0, pauses - 1);
+            if (pauses == 0) {
+                process.resume();
+            }
+        }
+
+        /** The clock runs at a leader's skew, else the newest skew still active, else true time. */
+        void updateClockRate() {
+            clock.setRate(
+                    leaderSkew.orElse(skews.isEmpty() ? 1.0 : skews.lastEntry().getValue()));
+        }
+
+        /** design 12.6: calm undoes every time fault; the clock keeps whatever jumps it made. */
+        void calmTime() {
+            pauses = 0;
+            process.resume();
+            skews.clear();
+            leaderSkew = Optional.empty();
+            updateClockRate();
         }
 
         void crash() {
             invariants.crashed(id);
+            pauses = 0;
             process.kill();
             network.detach(id);
             disk.crash();
@@ -188,15 +312,20 @@ public final class ClusterSimulation {
     private final SimNetwork network;
     private final boolean lan;
     private final boolean smallBatches;
+    private final ReadMode readMode;
     private final RaftNode.Options nodeOptions;
     private final RaftInvariants invariants = new RaftInvariants();
     private final Workload workload;
+    private final List<String> counterexample = new ArrayList<>(); // for the failure report
+    private final long[] window = new long[2]; // virtual time span to replay for a linearizability failure
+    private boolean noReplay; // set in a replay for a report, which must not replay again, and by the minimiser
     private final List<Integer> members = new ArrayList<>();
     private final TreeMap<Integer, Node> nodes = new TreeMap<>();
     private final List<Timers.Cancellable> pending = new ArrayList<>(); // fault endings and restarts
     private final TreeMap<Integer, Double> activeLoss = new TreeMap<>(); // fault number -> probability
     private int faultNumber;
     private int churning; // churn faults now active
+    private final TreeMap<Integer, Double> leaderSkews = new TreeMap<>(); // fault number -> rate, clock-leader
     private final SplitMix64 churnRandom;
     // term -> its leader's commit index when churn first saw it, or -1 once churn has dealt with that term
     private final TreeMap<Long, Long> churnedTerms = new TreeMap<>();
@@ -205,12 +334,14 @@ public final class ClusterSimulation {
     private int faults;
     private int crashes;
     private int linkFaults;
+    private int timeFaults;
     private long slowestCalmNanos;
 
     private ClusterSimulation(long seed, FaultPlan plan, PlantedBugs bugs) {
         this.seed = seed;
         this.plan = plan;
         this.bugs = bugs;
+        this.readMode = readMode(seed, bugs);
         SplitMix64 root = new SplitMix64(seed);
         // design 12.2, stage 1: the seed picks the configuration; here, the network's speed (ADR 0038)
         this.lan = root.fork("config").chance(0.5);
@@ -228,13 +359,37 @@ public final class ClusterSimulation {
         for (int id : members) {
             nodes.put(id, new Node(id, root));
         }
-        int clients = 3 + root.fork("clients").nextInt(3); // 3 to 5
-        this.workload = new Workload(kernel, network, root.fork("workload"), members, clients, KEYS);
+        // design 12.7: 3 to 10 clients on 5 to 20 keys (ADR 0046)
+        SplitMix64 shape = root.fork("clients");
+        int clients = 3 + shape.nextInt(8);
+        int keys = 5 + shape.nextInt(16);
+        this.workload = new Workload(kernel, trace, network, root.fork("workload"), members, clients, keys, readMode);
     }
 
     /** Runs the plan the seed generates (design 12.2). */
     public static Result run(long seed, PlantedBugs bugs) {
-        return run(seed, FaultPlan.generate(new SplitMix64(seed).fork("plan")), bugs);
+        return run(seed, generatePlan(seed, bugs), bugs);
+    }
+
+    /**
+     * The plan a seed generates. Seeds whose clients read by lease get clocks that behave as leases assume;
+     * B7 gives them wild clocks anyway (design 13.5, ADR 0046).
+     */
+    public static FaultPlan generatePlan(long seed, PlantedBugs bugs) {
+        boolean wellBehaved = readMode(seed, bugs) == ReadMode.LEASE && !bugs.isOn(PlantedBug.B7);
+        return FaultPlan.generate(
+                new SplitMix64(seed).fork("plan"), wellBehaved ? FaultPlan.Clocks.WELL_BEHAVED : FaultPlan.Clocks.WILD);
+    }
+
+    /** design 12.2, stage 1: half the seeds read by ReadIndex, half by lease; B7 always uses leases. */
+    static ReadMode readMode(long seed, PlantedBugs bugs) {
+        if (bugs.isOn(PlantedBug.B7)) {
+            return ReadMode.LEASE;
+        }
+        if (bugs.isOn(PlantedBug.B6)) {
+            return ReadMode.READ_INDEX; // B6 breaks the ReadIndex path
+        }
+        return new SplitMix64(seed).fork("reads").chance(0.5) ? ReadMode.LEASE : ReadMode.READ_INDEX;
     }
 
     /** Runs a given plan; the seed drives everything else (latencies, timeouts, what a crash keeps). */
@@ -242,8 +397,29 @@ public final class ClusterSimulation {
         return new ClusterSimulation(seed, plan, bugs).run();
     }
 
+    /**
+     * Runs a given plan and hands every step to {@code eachStep} as it happens, numbered from 1: the full
+     * event log of {@code replay --trace} (design 12.9).
+     */
+    public static Result run(long seed, FaultPlan plan, PlantedBugs bugs, Consumer<String> eachStep) {
+        ClusterSimulation simulation = new ClusterSimulation(seed, plan, bugs);
+        simulation.trace.setListener(eachStep);
+        return simulation.run();
+    }
+
+    /**
+     * Runs a given plan without replaying it for the failure report's window: the minimiser runs a plan
+     * hundreds of times and needs only to know which checker failed.
+     */
+    static Result runWithoutReplay(long seed, FaultPlan plan, PlantedBugs bugs) {
+        ClusterSimulation simulation = new ClusterSimulation(seed, plan, bugs);
+        simulation.noReplay = true;
+        return simulation.run();
+    }
+
     private Result run() {
         Optional<String> failure = Optional.empty();
+        Optional<Failure> report = Optional.empty();
         try {
             for (Node node : nodes.values()) {
                 node.start();
@@ -259,6 +435,13 @@ public final class ClusterSimulation {
         } catch (CheckFailed | InvariantViolation e) {
             failure =
                     Optional.of("seed " + seed + " at " + FaultPlan.seconds(kernel.nanoTime()) + ": " + e.getMessage());
+            String message = e.getMessage();
+            String checker = message.contains(":") ? message.substring(0, message.indexOf(':')) : message;
+            List<String> around = trace.tail();
+            if (!counterexample.isEmpty() && !noReplay) {
+                around = new ClusterSimulation(seed, plan, bugs).eventsBetween(window[0], window[1]);
+            }
+            report = Optional.of(new Failure(checker, kernel.nanoTime(), trace.count(), around, counterexample));
         }
         long terms = 0;
         for (Node node : nodes.values()) {
@@ -270,8 +453,10 @@ public final class ClusterSimulation {
                 failure,
                 lan,
                 smallBatches,
+                readMode,
                 plan.nodes(),
                 workload.clients(),
+                workload.keys(),
                 workload.completed(),
                 workload.indeterminate(),
                 invariants.highestCommitted(),
@@ -279,6 +464,7 @@ public final class ClusterSimulation {
                 faults,
                 crashes,
                 linkFaults,
+                timeFaults,
                 terms,
                 invariants.leaders().size(),
                 network.sent(),
@@ -286,7 +472,8 @@ public final class ClusterSimulation {
                 network.duplicated(),
                 slowestCalmNanos,
                 trace.count(),
-                trace.hash());
+                trace.hash(),
+                report);
     }
 
     // ---- Phases (design 12.6) ----
@@ -314,6 +501,10 @@ public final class ClusterSimulation {
         }
         pending.clear(); // this cancels the step that ends each churn fault, so end churn here too
         churning = 0;
+        leaderSkews.clear();
+        for (Node node : nodes.values()) {
+            node.calmTime();
+        }
         network.healAll();
         activeLoss.clear();
         network.setLossProbability(0);
@@ -377,9 +568,22 @@ public final class ClusterSimulation {
         runUntilClientsIdle("reading every key");
         switch (LinearizabilityChecker.check(workload.history(), CHECK_STEPS)) {
             case LinearizabilityChecker.Verdict.Linearizable _ -> {}
-            case LinearizabilityChecker.Verdict.NotLinearizable bad ->
+            case LinearizabilityChecker.Verdict.NotLinearizable bad -> {
+                List<Operation> shrunk = LinearizabilityChecker.shrink(bad.operations(), CHECK_STEPS);
+                long lastInvoke = 0;
+                long lastComplete = 0;
+                for (Operation op : shrunk) {
+                    counterexample.add(describe(op));
+                    lastInvoke = Math.max(lastInvoke, op.invokeNanos());
+                    lastComplete = Math.max(lastComplete, op.completeNanos().orElse(op.invokeNanos()));
+                }
+                // the events from a little before the last of them began until it ended (design 13.6)
+                window[0] = Math.max(0, lastInvoke - WINDOW_BEFORE_NANOS);
+                window[1] = lastComplete;
                 throw new CheckFailed("linearizability: no order explains what clients saw for key "
-                        + bad.key().asUtf8() + " (" + bad.operations().size() + " operations)");
+                        + bad.key().asUtf8() + " (" + bad.operations().size() + " operations; these "
+                        + shrunk.size() + " alone cannot be ordered)");
+            }
             case LinearizabilityChecker.Verdict.Unknown unknown ->
                 throw new CheckFailed("linearizability: unknown; the search for key "
                         + unknown.key().asUtf8()
@@ -484,6 +688,27 @@ public final class ClusterSimulation {
                     updateLoss();
                 });
             }
+            case Fault.Pause p -> {
+                timeFaults++;
+                Node node = nodes.get(p.node());
+                node.pause();
+                later(endsIn, node::resume);
+            }
+            case Fault.ClockSkew k -> skew(nodes.get(k.node()), k.rate(), endsIn);
+            case Fault.ClockSkewLeader k -> {
+                timeFaults++;
+                int number = faultNumber++;
+                leaderSkews.put(number, k.rate());
+                skewLeaders();
+                later(endsIn, () -> {
+                    leaderSkews.remove(number);
+                    skewLeaders();
+                });
+            }
+            case Fault.ClockJump j -> {
+                timeFaults++;
+                nodes.get(j.node()).clock.jump(j.jumpNanos());
+            }
             case Fault.Crash c -> {
                 Node node = nodes.get(c.node());
                 if (node.raft.isPresent()) {
@@ -499,6 +724,17 @@ public final class ClusterSimulation {
         }
     }
 
+    private void skew(Node node, double rate, long endsIn) {
+        timeFaults++;
+        int number = faultNumber++;
+        node.skews.put(number, rate);
+        node.updateClockRate();
+        later(endsIn, () -> {
+            node.skews.remove(number);
+            node.updateClockRate();
+        });
+    }
+
     private static long duration(Fault fault) {
         return switch (fault) {
             case Fault.Partition p -> p.durationNanos();
@@ -508,6 +744,10 @@ public final class ClusterSimulation {
             case Fault.Churn c -> c.durationNanos();
             case Fault.Slow s -> s.durationNanos();
             case Fault.Loss l -> l.durationNanos();
+            case Fault.Pause p -> p.durationNanos();
+            case Fault.ClockSkew k -> k.durationNanos();
+            case Fault.ClockSkewLeader k -> k.durationNanos();
+            case Fault.ClockJump _ -> 0;
             case Fault.Crash _ -> Long.MAX_VALUE; // the restart is scheduled separately
         };
     }
@@ -561,7 +801,13 @@ public final class ClusterSimulation {
     /** Runs one event, then checks every invariant. */
     private void step() {
         if (!kernel.step()) {
-            throw new CheckFailed("the simulation ran out of events");
+            throw new CheckFailed("simulator: the simulation ran out of events");
+        }
+        if (trace.count() > MAX_EVENTS) {
+            // A message storm: under some planted bugs (B3), a leader and a follower reject each other
+            // forever, and duplicated messages multiply the exchanges. Counted in events, not wall time, so
+            // the outcome is the same on every machine (ADR 0047).
+            throw new CheckFailed("simulator: more than " + MAX_EVENTS + " events; " + describe());
         }
         List<RaftInvariants.NodeView> views = new ArrayList<>(nodes.size());
         for (Node node : nodes.values()) {
@@ -569,9 +815,19 @@ public final class ClusterSimulation {
                 continue;
             }
             RaftNode raft = node.raft.get();
+            String state = raft.role() + " term " + raft.term() + " commit " + raft.commitIndex();
+            if (!state.equals(node.lastState)) {
+                // state changes go in the trace, so a failure report can tell the story (design 13.6)
+                if (!raft.role().equals(node.lastRole) || raft.term() != node.lastTerm) {
+                    trace.record("node " + node.id + " is " + raft.role() + " in term " + raft.term());
+                }
+                node.lastState = state;
+                node.lastRole = raft.role();
+                node.lastTerm = raft.term();
+            }
             if (raft.failure().isPresent()) {
-                throw new CheckFailed(
-                        "node " + node.id + " stopped: " + raft.failure().get());
+                throw new CheckFailed("node failure: node " + node.id + " stopped: "
+                        + raft.failure().get());
             }
             views.add(new RaftInvariants.NodeView(
                     node.id,
@@ -600,6 +856,26 @@ public final class ClusterSimulation {
         invariants.check(views);
         if (churning > 0) {
             churn();
+        }
+        skewLeaders();
+    }
+
+    /**
+     * While a {@code clock-leader} fault lasts, every node that thinks it leads runs on the skewed clock, and
+     * drops back to its own rate once it no longer does (ADR 0046). A leader cut off meanwhile keeps both
+     * its belief and its wrong clock, which is when a lease can outlast its leadership.
+     */
+    private void skewLeaders() {
+        Optional<Double> rate = leaderSkews.isEmpty()
+                ? Optional.empty()
+                : Optional.of(leaderSkews.lastEntry().getValue());
+        for (Node node : nodes.values()) {
+            boolean leads = node.raft.isPresent() && node.raft.get().role() == Role.LEADER;
+            Optional<Double> wanted = leads ? rate : Optional.empty();
+            if (!wanted.equals(node.leaderSkew)) {
+                node.leaderSkew = wanted;
+                node.updateClockRate();
+            }
         }
     }
 
@@ -640,14 +916,73 @@ public final class ClusterSimulation {
         }
     }
 
+    /** A run that takes more steps than this fails; the heaviest of 2,000 correct seeds took 1.74 million. */
+    static final long MAX_EVENTS = 10_000_000L;
+
+    /** How long before the last unorderable operation began the replayed events start. */
+    private static final long WINDOW_BEFORE_NANOS = 1_000_000_000L;
+
+    /** How many replayed events a report keeps at most: the last ones. */
+    private static final int WINDOW_EVENTS = 1_000;
+
+    /**
+     * Runs this simulation again and returns the steps taken between two virtual times, each with its time.
+     * Raw event-queue steps are left out: the messages, state changes, faults and client results they cause
+     * are recorded too, and say more.
+     */
+    private List<String> eventsBetween(long fromNanos, long toNanos) {
+        noReplay = true;
+        ArrayDeque<String> kept = new ArrayDeque<>();
+        trace.setListener(numbered -> {
+            long now = kernel.nanoTime();
+            String step = numbered.substring(numbered.indexOf(' ') + 1);
+            if (now < fromNanos || now > toNanos || Character.isDigit(step.charAt(0))) {
+                return;
+            }
+            kept.addLast(FaultPlan.seconds(now) + " " + numbered);
+            if (kept.size() > WINDOW_EVENTS) {
+                kept.removeFirst();
+            }
+        });
+        run();
+        return List.copyOf(kept);
+    }
+
+    /** An operation in a line, such as {@code client 2 Get k1 [1.204s, 1.230s] -> Read[value=...]}. */
+    private static String describe(Operation op) {
+        return "client " + op.client() + " " + op.call() + " " + op.key().asUtf8() + " ["
+                + FaultPlan.seconds(op.invokeNanos()) + ", "
+                + (op.completeNanos().isPresent()
+                        ? FaultPlan.seconds(op.completeNanos().getAsLong())
+                        : "never") + "] -> "
+                + op.response().map(Object::toString).orElse("unknown");
+    }
+
+    /** A message in a line: commands are summarised by their index and term (design 13.6, the event trace). */
+    private static String describe(Message message) {
+        return switch (message) {
+            case Message.AppendEntries ae ->
+                "AppendEntries(term " + ae.term() + ", prev " + ae.prevLogIndex() + "/" + ae.prevLogTerm()
+                        + ", entries "
+                        + (ae.entries().isEmpty()
+                                ? "none"
+                                : ae.entries().getFirst().index() + ".."
+                                        + ae.entries().getLast().index() + " of term "
+                                        + ae.entries().getLast().term())
+                        + ", commit " + ae.leaderCommit() + ", round " + ae.readContext() + ")";
+            default -> message.toString();
+        };
+    }
+
     /** Sees every message between nodes as it leaves; a vote or a success must already be on the sender's disk. */
     private void observe(int from, int to, byte[] bytes) {
         Message message;
         try {
             message = MessageCodec.decode(bytes);
         } catch (DecodeException e) {
-            throw new CheckFailed("node " + from + " sent an undecodable message: " + e.getMessage());
+            throw new CheckFailed("node failure: node " + from + " sent an undecodable message: " + e.getMessage());
         }
+        trace.record("message " + from + "->" + to + " " + describe(message));
         RaftNode sender = nodes.get(from).raft.orElseThrow();
         if (message instanceof Message.RequestVoteReply reply && reply.granted() && !reply.preVote()) {
             HardState durable = sender.durableHardState();

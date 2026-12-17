@@ -16,6 +16,12 @@ public record RaftOptions(int heartbeatTicks, int electionTicksMin, int election
     /** Real time per tick, in nanoseconds (design 8.2). */
     public static final long TICK_NANOS = 20_000_000L;
 
+    /**
+     * Lease reads assume no node's clock runs more than this much fast or slow, and that clocks never jump
+     * (design 9.4, ADR 0046).
+     */
+    public static final double MAX_CLOCK_DRIFT = 0.10;
+
     public RaftOptions {
         if (heartbeatTicks < 1) {
             throw new IllegalArgumentException("heartbeatTicks must be positive: " + heartbeatTicks);
@@ -37,6 +43,19 @@ public record RaftOptions(int heartbeatTicks, int electionTicksMin, int election
      */
     public static RaftOptions defaults() {
         return new RaftOptions(5, 50, 100, 1L << 20);
+    }
+
+    /**
+     * How long, by the leader's clock, a majority's confirmation lets it answer reads alone (ADR 0046).
+     *
+     * <p>A follower that confirmed the leader refuses pre-votes until {@code electionTicksMin} of its own ticks
+     * have passed, so no new leader can exist before then. Two ticks are taken off for the follower counting
+     * from a tick boundary and for a clock-rate change mid-tick; then the follower's clock may run fast by
+     * the drift, and the leader's slow by it, so the rest is scaled by {@code (1 - d) / (1 + d)}. With the
+     * defaults: 48 ticks of 20 ms × 0.818, about 785 ms.
+     */
+    public long leaseNanos() {
+        return (long) ((electionTicksMin - 2) * TICK_NANOS * (1 - MAX_CLOCK_DRIFT) / (1 + MAX_CLOCK_DRIFT));
     }
 
     /** The same timing with another batch limit. */

@@ -5,12 +5,12 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 5 of 10** (replication and the state machine). A single-node LSM store that survives
-> 10,000 simulated crashes, and a Raft-replicated store checked across 2,000 simulated clusters with
-> partitions, message loss, duplication and crashes. Simulated clients write and read through the real client
-> library (sessions make retried writes exactly-once; reads use ReadIndex). Over a million client operations
-> are checked linearizable, the Raft invariants hold after every event, and the planted bugs B1 to B5, B9 and
-> B16 are each caught. Next: the other read modes and hardening.
+> Status: **milestone 6 of 10** (reads and hardening). A single-node LSM store that survives 10,000 simulated
+> crashes, and a Raft-replicated store checked across 2,000 simulated clusters with partitions, message loss,
+> duplication, crashes, process pauses and clocks that drift or jump. Simulated clients write and read through
+> the real client library, by ReadIndex or by lease. Over two million client operations are checked
+> linearizable, the Raft invariants hold after every event, and the planted bugs B1 to B9 and B16 are each
+> caught. A failing seed comes with a report and a fault plan that can be minimised. Next: snapshots.
 
 ## Build
 
@@ -24,13 +24,23 @@ mvn -pl tars-sim test -Dtest=EngineSimulationTest   # just the engine crash simu
 mvn -pl tars-sim test -Dtest=ClusterSimulationTest  # just the cluster simulation
 ```
 
-`mvn package` also builds two runnable jars:
+`mvn package` also builds three runnable jars:
 
 ```bash
 java -jar tars-server/target/tars.jar verify <data-dir>       # check every checksum; exit 1 on damage
 java -jar tars-server/target/tars.jar dump-sst <file.sst>     # an SSTable's properties and entries
 java -jar tars-server/target/tars.jar dump-log <dir>          # the records of every log segment
 java --enable-native-access=ALL-UNNAMED -jar tars-bench/target/tars-bench.jar --keys 1000000 --out report.md
+```
+
+The simulator's command line (design 12.9):
+
+```bash
+java -jar tars-sim/target/tars-sim.jar run --seeds 1..2000           # many seeds, one per core at a time
+java -jar tars-sim/target/tars-sim.jar run --seeds 1..3000 --bug B7  # with a planted bug switched on
+java -jar tars-sim/target/tars-sim.jar replay --seed 418 --bug B7    # one seed: its failure report
+java -jar tars-sim/target/tars-sim.jar replay --seed 418 --trace     # every step of the run
+java -jar tars-sim/target/tars-sim.jar minimize --seed 418 --bug B7 --out min.plan
 ```
 
 Benchmark numbers mean something only on native Linux: on macOS, fsync returns before the data is on disk.
@@ -68,14 +78,25 @@ chaos 8.000s
   at 3.000s isolate-leader for 1.000s
   at 3.500s churn for 2.000s
   at 6.000s crash 3 restart-after 0.800s
+  at 6.500s pause 2 for 1.500s
+  at 7.000s clock 1 x0.900 for 2.000s
+  at 7.200s clock-leader x0.400 for 1.000s
+  at 7.500s clock-jump 2 +1.200s
 calm
 ```
 
-Faults include partitions, one-way cuts, slow links, message loss and crashes. One more, churn, cuts off
-each new leader as soon as it wins or as soon as it commits.
+Faults include partitions, one-way cuts, slow links, message loss and crashes. Churn cuts off each new
+leader as soon as it wins or as soon as it commits. A node can also freeze (a long garbage-collection pause),
+and its clock can run fast or slow, or leap forward; `clock-leader` slows whichever node leads.
 
-Simulated clients run throughout, through the real client library. They put, delete, compare-and-set and
-read a few shared keys, and record when each operation started and ended and what it returned.
+Simulated clients run throughout, through the real client library: 3 to 10 of them on 5 to 20 keys, with a
+mix of puts, deletes, compare-and-sets and reads that each seed chooses. They record when each operation
+started and ended and what it returned.
+
+Reads come in four modes (design 9.4). READ_INDEX, the default, confirms leadership with a round of
+heartbeats before answering. LEASE skips the round while a majority confirmed the leader recently; this is
+safe only while clocks drift less than 10%, so the simulator keeps them in that range on lease seeds.
+UNSAFE_LOCAL and STALE answer at once and are not linearizable; they exist to show why.
 
 During chaos, faults strike. During calm, everything heals, and within twenty election timeouts the cluster
 must have one stable leader, every node must have caught up, and every client must be served again.
@@ -92,14 +113,23 @@ At the end, every client reads every key, and a
 [linearizability checker](tars-check/src/main/java/io/tarsdb/check/LinearizabilityChecker.java) searches for
 one order of all the operations that explains every result.
 
-The test runs 2,000 seeds, replays seeds to check runs are deterministic, and switches on these planted bugs
-to check each is caught:
+When a seed fails, its report gives the checker that failed, the configuration, the plan and the events
+around the failure. A linearizability failure also lists the few operations that no order can explain. For
+example, from B7: a compare-and-set writes a value, a delete removes it, then a lease read on an old,
+isolated leader still returns it. The minimiser removes faults one at a time and keeps each removal after
+which the same checker still fails.
+
+The test runs 2,000 seeds in parallel, replays seeds to check runs are deterministic, and switches on these
+planted bugs to check each is caught:
 
 - B1: a vote sent before it is saved
 - B2: an old-term entry committed by counting copies
 - B3: a follower that truncates on any shorter message
 - B4: success replied before the entries are on disk
 - B5: a candidate with an out-of-date log that wins
+- B6: reads answered by a leader with no leadership check
+- B7: lease reads while clocks drift far more than leases allow
+- B8: a read answered before the new leader has committed an entry of its term
 - B9: no duplicate check for retried writes
 - B16: every node waits the same election timeout
 
@@ -140,7 +170,7 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 | `tars-env-real` | Real files, event loop and worker threads (3); TCP and clock | 3, 8 |
 | `tars-server` | `tars` command-line tools (3); server process | 3, 8 |
 | `tars-check` | Raft invariant checker (4); linearizability checker (5) | 4–6 |
-| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5) | 1–7 |
+| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5); clocks, pauses, minimiser, command line (6) | 1–7 |
 | `tars-bench` | Engine benchmarks against RocksDB (3); cluster benchmarks | 3, 9 |
 
 ## Documents

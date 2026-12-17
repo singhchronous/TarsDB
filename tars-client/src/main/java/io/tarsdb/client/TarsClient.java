@@ -4,6 +4,7 @@ import io.tarsdb.common.Bytes;
 import io.tarsdb.common.DecodeException;
 import io.tarsdb.common.protocol.ClientCodec;
 import io.tarsdb.common.protocol.ClientRequest;
+import io.tarsdb.common.protocol.ReadMode;
 import io.tarsdb.common.protocol.Result;
 import io.tarsdb.env.Clock;
 import io.tarsdb.env.Network;
@@ -34,14 +35,20 @@ import java.util.function.LongFunction;
 public final class TarsClient {
 
     /**
-     * Timing.
+     * Timing, and how reads are served.
      *
      * @param attemptTimeoutNanos how long one attempt waits for an answer before trying the next node
      * @param firstBackoffNanos the first pause before a retry; each one doubles
      * @param maxBackoffNanos the longest pause
      * @param deadlineNanos how long an operation may take in all
+     * @param readMode how {@link #get} asks nodes to serve reads (design 9.4)
      */
-    public record Options(long attemptTimeoutNanos, long firstBackoffNanos, long maxBackoffNanos, long deadlineNanos) {
+    public record Options(
+            long attemptTimeoutNanos,
+            long firstBackoffNanos,
+            long maxBackoffNanos,
+            long deadlineNanos,
+            ReadMode readMode) {
 
         public Options {
             if (attemptTimeoutNanos <= 0
@@ -54,7 +61,12 @@ public final class TarsClient {
 
         /** design 9.6: backoff from 50 ms to 1 s, a 10 s deadline; 500 ms per attempt (ADR 0042). */
         public static Options defaults() {
-            return new Options(500_000_000L, 50_000_000L, 1_000_000_000L, 10_000_000_000L);
+            return new Options(500_000_000L, 50_000_000L, 1_000_000_000L, 10_000_000_000L, ReadMode.READ_INDEX);
+        }
+
+        /** The same, with reads served another way. */
+        public Options withReadMode(ReadMode mode) {
+            return new Options(attemptTimeoutNanos, firstBackoffNanos, maxBackoffNanos, deadlineNanos, mode);
         }
     }
 
@@ -136,9 +148,10 @@ public final class TarsClient {
                 done);
     }
 
-    /** A linearizable read (design 9.3). */
+    /** A read, served as {@link Options#readMode} says: by default linearizable (design 9.3). */
     public void get(Bytes key, Consumer<Outcome> done) {
-        start(new Operation(false, id -> new ClientRequest.Get(id, key), done));
+        ReadMode mode = options.readMode();
+        start(new Operation(false, id -> new ClientRequest.Get(id, key, mode), done));
     }
 
     /** True while an operation is in progress; a client does one at a time (design 9.2, step 2). */

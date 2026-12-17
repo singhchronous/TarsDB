@@ -49,6 +49,68 @@ public final class LinearizabilityChecker {
 
     private LinearizabilityChecker() {}
 
+    /**
+     * A small set of one key's operations that still cannot be ordered: the client-visible evidence of a
+     * failure (design 13.6). Starting from {@code operations}, which must not be linearizable, it drops one
+     * operation at a time, last first, keeping each drop after which the rest is still not linearizable.
+     *
+     * <p>A write is never dropped while a remaining operation saw or expected its value. Otherwise the
+     * evidence would shrink to "a read saw a value nobody wrote", which is true of the smaller set but says
+     * nothing about the bug.
+     */
+    public static List<Operation> shrink(List<Operation> operations, long maxSteps) {
+        if (!checkKey(operations, maxSteps).equals(Optional.of(false))) {
+            throw new IllegalArgumentException("only a set that is not linearizable can be shrunk");
+        }
+        List<Operation> kept = new ArrayList<>(operations);
+        boolean dropped = true;
+        while (dropped) {
+            dropped = false;
+            for (int i = kept.size() - 1; i >= 0; i--) {
+                Operation candidate = kept.get(i);
+                List<Operation> rest = new ArrayList<>(kept);
+                rest.remove(i);
+                if (isSeenBy(candidate, rest)) {
+                    continue;
+                }
+                if (checkKey(rest, maxSteps).equals(Optional.of(false))) {
+                    kept = rest;
+                    dropped = true;
+                }
+            }
+        }
+        return kept;
+    }
+
+    /** Whether {@code op} wrote a value some operation in {@code others} read, saw or expected. */
+    private static boolean isSeenBy(Operation op, List<Operation> others) {
+        Optional<Bytes> written = switch (op.call()) {
+            case Operation.Call.Put put -> Optional.of(put.value());
+            case Operation.Call.CompareAndSet cas -> Optional.of(cas.value());
+            default -> Optional.empty();
+        };
+        if (written.isEmpty()) {
+            return false;
+        }
+        for (Operation other : others) {
+            if (other.call() instanceof Operation.Call.CompareAndSet cas
+                    && cas.expected().equals(written)) {
+                return true;
+            }
+            if (other.response().isPresent()) {
+                Optional<Bytes> seen = switch (other.response().get()) {
+                    case Operation.Response.Read read -> read.value();
+                    case Operation.Response.CasFailed failed -> failed.current();
+                    case Operation.Response.Ok _ -> Optional.empty();
+                };
+                if (seen.equals(written)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     /** Checks every key's operations; at most {@code maxStepsPerKey} search steps per key. */
     public static Verdict check(List<Operation> history, long maxStepsPerKey) {
         TreeMap<Bytes, List<Operation>> byKey = new TreeMap<>();

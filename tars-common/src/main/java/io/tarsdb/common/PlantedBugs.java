@@ -36,6 +36,15 @@ public final class PlantedBugs {
         return enabled.contains(bug);
     }
 
+    /** The bugs switched on, comma-separated, such as "B6,B8"; empty if none. */
+    public String names() {
+        StringBuilder out = new StringBuilder();
+        for (PlantedBug bug : enabled) {
+            out.append(out.isEmpty() ? "" : ",").append(bug.name());
+        }
+        return out.toString();
+    }
+
     @Override
     public String toString() {
         return "PlantedBugs" + enabled; // EnumSet prints in declaration order, so this is stable

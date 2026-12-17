@@ -6,6 +6,7 @@ import io.tarsdb.check.Operation.Response;
 import io.tarsdb.client.TarsClient;
 import io.tarsdb.client.TarsClient.Outcome;
 import io.tarsdb.common.Bytes;
+import io.tarsdb.common.protocol.ReadMode;
 import io.tarsdb.common.protocol.Result;
 import java.util.ArrayList;
 import java.util.List;
@@ -18,7 +19,7 @@ import java.util.function.Consumer;
  * invocation time, completion time and result: the history the linearizability checker examines.
  *
  * <p>Every value written is unique ("c2-17": client 2's 17th write), so a read shows exactly which write it
- * saw. Few keys and several clients make operations on a key overlap often (ADR 0042).
+ * saw. Several clients on few keys make operations on a key overlap often (design 12.7, ADR 0046).
  */
 final class Workload {
 
@@ -42,6 +43,8 @@ final class Workload {
     }
 
     private final SimKernel kernel;
+    private final Trace trace;
+    private final int[] weights = new int[4]; // get, put, delete, compare-and-set
     private final List<Bytes> keys = new ArrayList<>();
     private final List<Client> clients = new ArrayList<>();
     private final List<Operation> history = new ArrayList<>();
@@ -52,12 +55,20 @@ final class Workload {
 
     Workload(
             SimKernel kernel,
+            Trace trace,
             SimNetwork network,
             SplitMix64 random,
             List<Integer> nodes,
             int clientCount,
-            int keyCount) {
+            int keyCount,
+            ReadMode readMode) {
         this.kernel = kernel;
+        this.trace = trace;
+        // design 12.7: the operation mix is drawn per seed, each kind weighted 1 to 10
+        SplitMix64 mix = random.fork("mix");
+        for (int kind = 0; kind < 4; kind++) {
+            weights[kind] = 1 + mix.nextInt(10);
+        }
         for (int k = 0; k < keyCount; k++) {
             keys.add(Bytes.ofUtf8("k" + k));
         }
@@ -70,7 +81,7 @@ final class Workload {
                     clientRandom.fork("library"),
                     network.clientEndpoint(c),
                     nodes,
-                    TarsClient.Options.defaults());
+                    TarsClient.Options.defaults().withReadMode(readMode));
             clients.add(new Client(c, library, clientRandom));
         }
     }
@@ -120,13 +131,13 @@ final class Workload {
             return;
         }
         Bytes key = keys.get(client.random.nextInt(keys.size()));
-        int roll = client.random.nextInt(10);
+        int roll = client.random.nextInt(weights[0] + weights[1] + weights[2] + weights[3]);
         Call call;
-        if (roll < 4) {
+        if (roll < weights[0]) {
             call = new Call.Get();
-        } else if (roll < 7) {
+        } else if (roll < weights[0] + weights[1]) {
             call = new Call.Put(freshValue(client));
-        } else if (roll < 8) {
+        } else if (roll < weights[0] + weights[1] + weights[2]) {
             call = new Call.Delete();
         } else {
             // Expect absent, or some value already written to the key by anyone: some succeed, some fail.
@@ -198,6 +209,8 @@ final class Workload {
                         throw new IllegalStateException("client " + client + " got " + done.result() + " for " + call);
                 };
         };
+        trace.record("client " + client + " " + call + " " + key.asUtf8() + " -> "
+                + response.map(Object::toString).orElse("unknown"));
         if (response.isPresent()) {
             completed++;
             if (call instanceof Call.Get) {
@@ -228,6 +241,10 @@ final class Workload {
 
     long indeterminate() {
         return indeterminate;
+    }
+
+    int keys() {
+        return keys.size();
     }
 
     int clients() {

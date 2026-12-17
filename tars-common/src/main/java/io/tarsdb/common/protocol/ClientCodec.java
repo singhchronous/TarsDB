@@ -55,7 +55,11 @@ public final class ClientCodec {
                 writeOptional(out, c.expected());
                 out.writeLengthPrefixed(c.value());
             }
-            case Get g -> out.writeByte(GET).writeVarLong(g.requestId()).writeLengthPrefixed(g.key());
+            case Get g ->
+                out.writeByte(GET)
+                        .writeVarLong(g.requestId())
+                        .writeLengthPrefixed(g.key())
+                        .writeByte(g.mode().code());
         }
         return out.toByteArray();
     }
@@ -86,7 +90,7 @@ public final class ClientCodec {
                             in.readLengthPrefixed(),
                             readOptional(in),
                             in.readLengthPrefixed());
-                case GET -> new Get(in.readVarLong(), in.readLengthPrefixed());
+                case GET -> new Get(in.readVarLong(), in.readLengthPrefixed(), ReadMode.ofCode(in.readByte()));
                 default -> throw new DecodeException("unknown request type");
             };
         } catch (IllegalArgumentException e) {

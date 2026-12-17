@@ -46,6 +46,22 @@ class LinearizabilityCheckerTest {
     }
 
     @Test
+    void aFailureShrinksToTheOperationsThatCannotBeOrdered() {
+        // A stale read buried among unrelated, harmless operations.
+        List<Operation> history = new ArrayList<>();
+        history.add(put(1, "a", 0, 10));
+        for (int i = 0; i < 10; i++) {
+            history.add(get(3, v("a"), 11 + i, 12 + i)); // harmless reads of a
+        }
+        history.add(put(1, "b", 30, 40));
+        history.add(get(2, v("a"), 50, 60)); // stale: b finished before this began
+        history.add(put(4, "c", 70, 80));
+        history.add(get(4, v("c"), 90, 95));
+        List<Operation> shrunk = LinearizabilityChecker.shrink(history, 1_000_000);
+        assertEquals(List.of(put(1, "a", 0, 10), put(1, "b", 30, 40), get(2, v("a"), 50, 60)), shrunk);
+    }
+
+    @Test
     void aReadSeesTheLastCompletedWrite() {
         assertEquals(true, linearizable(put(1, "a", 0, 10), get(2, v("a"), 20, 30)));
         assertEquals(true, linearizable(get(2, Optional.empty(), 0, 5), put(1, "a", 10, 20)));

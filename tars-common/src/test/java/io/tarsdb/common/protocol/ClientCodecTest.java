@@ -67,7 +67,7 @@ class ClientCodecTest {
                 Combinators.combine(id, id, id, bytes(), bytes()).as(ClientRequest.Put::new),
                 Combinators.combine(id, id, id, bytes()).as(ClientRequest.Delete::new),
                 Combinators.combine(id, id, id, bytes(), maybeBytes(), bytes()).as(ClientRequest.CompareAndSet::new),
-                Combinators.combine(id, bytes()).as(ClientRequest.Get::new));
+                Combinators.combine(id, bytes(), Arbitraries.of(ReadMode.class)).as(ClientRequest.Get::new));
     }
 
     @Provide

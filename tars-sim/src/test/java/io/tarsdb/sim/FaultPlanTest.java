@@ -13,7 +13,7 @@ class FaultPlanTest {
             tarsdb-fault-plan 1
             # a comment
             nodes 3
-            chaos 8.000s
+            chaos 9.000s
               at 0.731s partition 1 | 2 3 for 2.140s
               at 1.200s cut 2 -> 1 for 1.500s
               at 2.000s bridge 2 joins 1 | 3 for 2.000s
@@ -22,6 +22,10 @@ class FaultPlanTest {
               at 4.000s slow 1 -> 3 x100 for 2.000s
               at 5.000s loss 0.200 for 3.000s
               at 6.000s crash 3 restart-after 0.800s
+              at 6.500s pause 2 for 1.500s
+              at 7.000s clock 1 x0.900 for 2.000s
+              at 7.200s clock-leader x0.400 for 1.000s
+              at 7.500s clock-jump 2 +1.200s
             calm
             """;
 
@@ -30,21 +34,60 @@ class FaultPlanTest {
         FaultPlan plan = FaultPlan.parse(EXAMPLE);
         assertEquals(3, plan.nodes());
         FaultPlan.Phase.Chaos chaos = (FaultPlan.Phase.Chaos) plan.phases().getFirst();
-        assertEquals(8, chaos.faults().size());
+        assertEquals(12, chaos.faults().size());
         assertEquals(
                 new FaultPlan.Fault.Bridge(2, List.of(1), List.of(3), 2_000_000_000L),
                 chaos.faults().get(2).fault());
         assertEquals(
                 new FaultPlan.Fault.Churn(2_000_000_000L), chaos.faults().get(4).fault());
+        assertEquals(
+                new FaultPlan.Fault.Pause(2, 1_500_000_000L),
+                chaos.faults().get(8).fault());
+        assertEquals(
+                new FaultPlan.Fault.ClockSkew(1, 0.9, 2_000_000_000L),
+                chaos.faults().get(9).fault());
+        assertEquals(
+                new FaultPlan.Fault.ClockSkewLeader(0.4, 1_000_000_000L),
+                chaos.faults().get(10).fault());
+        assertEquals(
+                new FaultPlan.Fault.ClockJump(2, 1_200_000_000L),
+                chaos.faults().get(11).fault());
         assertEquals(EXAMPLE.replace("# a comment\n", ""), plan.format());
     }
 
     @Test
     void everyGeneratedPlanSurvivesARoundTrip() {
         for (long seed = 1; seed <= 500; seed++) {
-            FaultPlan plan = FaultPlan.generate(new SplitMix64(seed));
-            assertEquals(plan, FaultPlan.parse(plan.format()), plan.format());
+            for (FaultPlan.Clocks clocks : FaultPlan.Clocks.values()) {
+                FaultPlan plan = FaultPlan.generate(new SplitMix64(seed), clocks);
+                assertEquals(plan, FaultPlan.parse(plan.format()), plan.format());
+            }
         }
+    }
+
+    @Test
+    void wellBehavedClocksStayWithinTheDriftLeasesAllowFor() {
+        // ADR 0046: a lease assumes clocks within 10% of true time; only B7 plans break that
+        int skews = 0;
+        for (long seed = 1; seed <= 500; seed++) {
+            FaultPlan plan = FaultPlan.generate(new SplitMix64(seed), FaultPlan.Clocks.WELL_BEHAVED);
+            for (FaultPlan.Phase phase : plan.phases()) {
+                if (!(phase instanceof FaultPlan.Phase.Chaos chaos)) {
+                    continue;
+                }
+                for (FaultPlan.Timed timed : chaos.faults()) {
+                    double rate = switch (timed.fault()) {
+                        case FaultPlan.Fault.ClockSkew k -> k.rate();
+                        case FaultPlan.Fault.ClockSkewLeader k -> k.rate();
+                        case FaultPlan.Fault.ClockJump j -> throw new AssertionError("a jump: " + j);
+                        default -> 1.0;
+                    };
+                    assertTrue(rate >= 0.9 && rate <= 1.1, "rate " + rate);
+                    skews += rate == 1.0 ? 0 : 1;
+                }
+            }
+        }
+        assertTrue(skews > 100, "skews: " + skews);
     }
 
     @Test
