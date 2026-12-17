@@ -1,0 +1,69 @@
+package io.tarsdb.sim;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.List;
+import org.junit.jupiter.api.Test;
+
+class FaultPlanTest {
+
+    private static final String EXAMPLE = """
+            tarsdb-fault-plan 1
+            # a comment
+            nodes 3
+            chaos 8.000s
+              at 0.731s partition 1 | 2 3 for 2.140s
+              at 1.200s cut 2 -> 1 for 1.500s
+              at 2.000s bridge 2 joins 1 | 3 for 2.000s
+              at 3.000s isolate-leader for 1.000s
+              at 4.000s slow 1 -> 3 x100 for 2.000s
+              at 5.000s loss 0.200 for 3.000s
+              at 6.000s crash 3 restart-after 0.800s
+            calm
+            """;
+
+    @Test
+    void theExampleParsesAndFormatsBackToItself() {
+        FaultPlan plan = FaultPlan.parse(EXAMPLE);
+        assertEquals(3, plan.nodes());
+        FaultPlan.Phase.Chaos chaos = (FaultPlan.Phase.Chaos) plan.phases().getFirst();
+        assertEquals(7, chaos.faults().size());
+        assertEquals(
+                new FaultPlan.Fault.Bridge(2, List.of(1), List.of(3), 2_000_000_000L),
+                chaos.faults().get(2).fault());
+        assertEquals(EXAMPLE.replace("# a comment\n", ""), plan.format());
+    }
+
+    @Test
+    void everyGeneratedPlanSurvivesARoundTrip() {
+        for (long seed = 1; seed <= 500; seed++) {
+            FaultPlan plan = FaultPlan.generate(new SplitMix64(seed));
+            assertEquals(plan, FaultPlan.parse(plan.format()), plan.format());
+        }
+    }
+
+    @Test
+    void mistakesAreReportedWithTheirLine() {
+        assertError("nodes 3\ncalm\n", "line 1");
+        assertError(
+                "tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n  at 0.500s crash 4 restart-after 1.000s\ncalm\n",
+                "no node 4");
+        assertError("tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n  at 0.5s loss 0.100 for 1.000s\ncalm\n", "line 4");
+        assertError(
+                "tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n  at 0.500s explode 1 for 1.000s\ncalm\n",
+                "unknown fault");
+        assertError(
+                "tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n  at 3.000s isolate-leader for 1.000s\ncalm\n", "outside");
+        assertError("tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n", "end with a calm phase");
+        assertError(
+                "tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n  at 0.100s partition 1 2 | 2 3 for 1.000s\ncalm\n",
+                "both groups");
+    }
+
+    private static void assertError(String text, String expected) {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> FaultPlan.parse(text));
+        assertTrue(e.getMessage().contains(expected), e.getMessage());
+    }
+}

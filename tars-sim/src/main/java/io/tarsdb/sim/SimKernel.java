@@ -27,7 +27,7 @@ import java.util.PriorityQueue;
  *
  * <p>The kernel is the simulated process's {@link Clock} and {@link Timers}.
  */
-public final class SimKernel implements Clock, Timers {
+public final class SimKernel implements Clock, Timers, Scheduler {
 
     private static final class Event {
         final long time;
@@ -70,6 +70,7 @@ public final class SimKernel implements Clock, Timers {
     }
 
     /** Schedules {@code action} to run {@code delayNanos} from now; {@code label} names it in the trace. */
+    @Override
     public Cancellable schedule(long delayNanos, String label, Runnable action) {
         if (delayNanos < 0) {
             throw new IllegalArgumentException("negative delay: " + delayNanos);

@@ -5,11 +5,12 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 3 of 10** (compaction). A single-node LSM store with a write-ahead log, SSTables, leveled
-> compaction, back-pressure, and `verify` / `dump-sst` / `dump-log` tools, that survives 10,000 simulated
-> crashes against a reference model, hundreds of them in the middle of a flush or a compaction. The benchmark
-> harness runs against RocksDB; its first published numbers will come from native Linux
-> ([ADR 0035](docs/adr/0035-real-runtime-tools-and-benchmarks.md)). Next: the cluster simulator and elections.
+> Status: **milestone 4 of 10** (simulator and elections). A single-node LSM store that survives 10,000
+> simulated crashes, and Raft elections (PreVote, CheckQuorum) checked across 2,000 simulated clusters with
+> partitions, message loss and crashes: never two leaders in a term, and a leader always emerges once faults
+> stop. The engine benchmark harness runs against RocksDB; its first published numbers will come from native
+> Linux ([ADR 0035](docs/adr/0035-real-runtime-tools-and-benchmarks.md)). Next: log replication and the state
+> machine.
 
 ## Build
 
@@ -19,7 +20,8 @@ Needs JDK 25 and Maven 3.9 or later.
 export JAVA_HOME=$(/usr/libexec/java_home -v 25)   # macOS; on Linux point JAVA_HOME at your JDK 25
 mvn verify                                          # compile (warnings are errors), format check, all tests
 mvn spotless:apply                                  # fix formatting
-mvn -pl tars-sim test -Dtest=EngineSimulationTest   # just the crash simulation
+mvn -pl tars-sim test -Dtest=EngineSimulationTest   # just the engine crash simulation
+mvn -pl tars-sim test -Dtest=ClusterSimulationTest  # just the cluster simulation
 ```
 
 `mvn package` also builds two runnable jars:
@@ -49,6 +51,31 @@ runs seeds until 10,000 crashes have passed, replays seeds to check the run is d
 planted bugs to check they are caught: B10 (a compaction that drops a tombstone too early, so a deleted key
 comes back), B11 and B12 (a flush or compaction that breaks the crash-safety ordering rule), B13
 and B15 (a log that mistakes corruption for a torn write, or ignores a failed fsync).
+
+## Cluster simulation
+
+[`ClusterSimulation`](tars-sim/src/main/java/io/tarsdb/sim/ClusterSimulation.java) runs a whole cluster of 3 or 5
+Raft nodes in one thread, each with its own simulated disk, on a simulated network where every message has
+its own latency, and some are lost or delivered twice. A seed generates a
+[fault plan](tars-sim/src/main/java/io/tarsdb/sim/FaultPlan.java): plain text that can be saved, edited and
+replayed.
+
+```
+tarsdb-fault-plan 1
+nodes 3
+chaos 8.000s
+  at 0.731s partition 1 | 2 3 for 2.140s
+  at 3.000s isolate-leader for 1.000s
+  at 6.000s crash 3 restart-after 0.800s
+calm
+```
+
+During chaos, faults strike; during calm, everything heals and the cluster must settle on one leader within
+twenty election timeouts. After every event, a checker looks inside every node at once for the Raft
+invariants that elections can break: two leaders in one term, a term going backwards (even across a crash),
+two votes in one term, or a vote promised before it is on disk. The test runs 2,000 seeds, replays seeds to
+check runs are deterministic, and switches on planted bugs B1 (a vote sent before it is saved) and B16 (every
+node waits the same election timeout) to check they are caught.
 
 ## Determinism rules
 
@@ -81,13 +108,13 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 | `tars-env` | The `Env` interface: clock, timers, randomness, storage, network, background tasks | 0 |
 | `tars-log` | Durable append-only log: checksummed records, segments, group commit, torn-tail recovery | 1 |
 | `tars-storage` | LSM storage engine: memtables, SSTables with bloom filters, block and table caches, manifest, scans, compaction, verifier | 1–3 |
-| `tars-raft` | Raft core and Raft log store (on `tars-log`) | 4–7 |
-| `tars-node` | State machine, sessions, event loop, message codec | 5 |
+| `tars-raft` | Raft core: elections, PreVote, CheckQuorum (4); replication and the Raft log store (5–7) | 4–7 |
+| `tars-node` | Raft node and message codec (4); state machine, sessions, event loop (5) | 4–5 |
 | `tars-client` | Client library | 5 |
 | `tars-env-real` | Real files, event loop and worker threads (3); TCP and clock | 3, 8 |
 | `tars-server` | `tars` command-line tools (3); server process | 3, 8 |
-| `tars-check` | Linearizability and invariant checkers | 4–6 |
-| `tars-sim` | Deterministic simulator | 1, 4–7 |
+| `tars-check` | Raft invariant checker (4); linearizability checker (5) | 4–6 |
+| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4–7) | 1–7 |
 | `tars-bench` | Engine benchmarks against RocksDB (3); cluster benchmarks | 3, 9 |
 
 ## Documents

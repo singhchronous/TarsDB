@@ -28,7 +28,7 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | 5.2 The environment interface | [0024](0024-group-commit-as-a-task.md) | Log flushing runs as one TaskRunner task |
 | 5.3 Modules | [0016](0016-package-and-group-io-tarsdb.md), [0020](0020-tars-log-module.md) | Package root `io.tarsdb`; **Changes**: new module `tars-log` between env and storage/raft |
 | 5.4 The determinism rules | [0018](0018-strict-determinism-rules.md) | **Changes**: stricter bans than the design's wording |
-| 5.6 The Raft core | [0003](0003-raft-core-pure-step-function.md) | Pure step function returning a Ready batch |
+| 5.6 The Raft core | [0003](0003-raft-core-pure-step-function.md), [0036](0036-election-only-raft-core.md), [0037](0037-raft-records-and-node-durability.md) | Pure step function returning a Ready batch; its fields grow with the milestones; promises wait for everything appended so far |
 | 5.7 Threads in the real runtime | [0024](0024-group-commit-as-a-task.md), [0034](0034-background-work-and-back-pressure.md) | No log writer thread; one in-flight flush task; one background job and one deletion task |
 | 6.1 Interface | [0029](0029-point-in-time-scans.md), [0033](0033-scans-pin-their-files.md) | Scans see the engine as of the moment they begin, and must be closed |
 | 6.2 Keys inside the engine | [0030](0030-sstable-byte-layout.md) | On disk: user key, then 8 bytes of sequence << 8 \| type |
@@ -42,6 +42,7 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | 6.12 Files on disk | [0022](0022-segment-header-and-names.md), [0026](0026-engine-log-numbering-and-dropping.md), [0028](0028-manifest-format-and-life-cycle.md) | `.wal` numbers are separate from `.sst` numbers; `CURRENT` holds a name and a newline |
 | 7 The Raft log and durability | [0020](0020-tars-log-module.md) | The log is a shared module used by both engine and Raft |
 | 7.1–7.2 What survives, record format | [0008](0008-term-and-vote-in-log-stream.md) | Term and vote as records in the log stream |
+| 7.2 Raft record payloads | [0037](0037-raft-records-and-node-durability.md) | Byte layout of `ENTRY` and `HARD_STATE`; an empty command is a no-op |
 | 7.2 Record format | [0017](0017-little-endian-fixed-integers.md), [0021](0021-length-check-in-record-frame.md), [0022](0022-segment-header-and-names.md) | **Changes**: frame gains a 4-byte length CRC; a 24-byte segment header seeds the checksum chain |
 | 7.3 Segments | [0022](0022-segment-header-and-names.md), [0023](0023-replay-rules-beyond-the-table.md) | Header and names; a half-created last segment is deleted |
 | 7.4 Overwriting a conflicting suffix | [0009](0009-suffix-overwrite-by-append.md) | Overwrite by appending |
@@ -49,18 +50,21 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | 7.7 When fsync fails | [0025](0025-simulated-disk-crash-model.md) | A failed sync drops the file's unwritten data in simulation |
 | 7.8 Reading the log at startup | [0021](0021-length-check-in-record-frame.md), [0023](0023-replay-rules-beyond-the-table.md) | **Changes**: stricter torn-versus-corrupt rules than the design's table |
 | 8 Raft | [0004](0004-raft.md) | Raft and its extensions |
+| 8.3–8.4, 8.7 Message rules, elections, CheckQuorum | [0036](0036-election-only-raft-core.md) | Pre-votes never raise a term; when a pre-vote is granted; CheckQuorum windows |
 | 9.2 Sessions | [0010](0010-sessions-inside-engine.md) | Sessions stored inside the engine |
 | 9.3–9.4 Reads | [0011](0011-readindex-default.md) | ReadIndex by default |
 | 10 Snapshots | [0012](0012-snapshots-hard-linked-sstables.md) | Hard-linked SSTable sets |
 | 11.1 Wire protocol | [0013](0013-hand-written-binary-protocol.md), [0017](0017-little-endian-fixed-integers.md) | Hand-written frames, little-endian |
 | 11.7 Command-line tools | [0035](0035-real-runtime-tools-and-benchmarks.md) | `verify`, `dump-sst`, `dump-log` in tars-server, logic beside the formats |
+| 12.2–12.3 Plans, simulated network | [0038](0038-fault-plans-and-calm-phases.md) | Text fault-plan format; each seed picks a default or data-centre network |
 | 12.4 Simulated disk | [0025](0025-simulated-disk-crash-model.md) | The crash model in detail |
 | 12.8 Engine simulator | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | SSTables damaged too; a failure needs an injected fault |
+| 12.6, 13.1, 13.3 Calm phases, invariants, liveness | [0038](0038-fault-plans-and-calm-phases.md) | Calm ends at a stable leader; term checks on durable state; checkers see views |
 | 13.2 Linearizability checker | [0014](0014-own-linearizability-checker.md) | Our own checker, cross-checked with Porcupine |
-| 13.5 Planted bugs | [0031](0031-planted-flush-bugs-and-sstable-faults.md) | **Changes**: B11 and B12 planted in milestone 2, not 3 |
+| 13.5 Planted bugs | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0039](0039-election-bugs-planted-early.md) | **Changes**: B11 and B12 planted in milestone 2, not 3; B1 and B16 in milestone 4 |
 | 14.1 Layers of testing | [0019](0019-build-tooling-versions.md) | JUnit, jqwik, ArchUnit versions |
 | 15.2–15.3 Benchmark method, engine benchmarks | [0035](0035-real-runtime-tools-and-benchmarks.md) | **Changes**: engine benchmarks are closed loop; results only from native Linux |
-| 17.1 Milestones | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0035](0035-real-runtime-tools-and-benchmarks.md) | **Changes**: B11 and B12 detection moved earlier; real files and threads built in milestone 3; the first benchmark page waits for Linux |
+| 17.1 Milestones | [0031](0031-planted-flush-bugs-and-sstable-faults.md), [0035](0035-real-runtime-tools-and-benchmarks.md), [0039](0039-election-bugs-planted-early.md) | **Changes**: B11 and B12 detection moved earlier; real files and threads built in milestone 3; the first benchmark page waits for Linux; B1 and B16 detection moved earlier |
 | 17.4 Repository layout | [0016](0016-package-and-group-io-tarsdb.md) | Group and package `io.tarsdb` |
 | 17.5 Coding conventions | [0019](0019-build-tooling-versions.md) | Formatter and enforcer settings |
 | 18.1 Decisions made | [0001](0001-java-25.md)–[0015](0015-fixed-membership.md) | One record per decision in the design's table |
@@ -104,3 +108,7 @@ it. A record marked **Changes** means the design's text there is no longer what 
 | [0033](0033-scans-pin-their-files.md) | Open scans keep the versions and files they need | 6.1, 6.7, 6.9 | Fills a gap |
 | [0034](0034-background-work-and-back-pressure.md) | One background job at a time, flush first; back-pressure as a signal | 5.7, 6.9, 6.11 | Fills a gap |
 | [0035](0035-real-runtime-tools-and-benchmarks.md) | Real files, tools and benchmark harness now; results from Linux | 11.7, 15.2, 15.3, 17.1 | Changes |
+| [0036](0036-election-only-raft-core.md) | Milestone 4's Raft core: elections, heartbeats, PreVote's term rules | 5.6, 8.3, 8.4, 8.7 | Fills a gap |
+| [0037](0037-raft-records-and-node-durability.md) | Raft record layout; promises wait for everything appended so far | 5.6, 7.2 | Fills a gap |
+| [0038](0038-fault-plans-and-calm-phases.md) | Text fault plans; calm until a stable leader; per-seed network speed | 12.2, 12.3, 12.6, 13.1, 13.3 | Fills a gap |
+| [0039](0039-election-bugs-planted-early.md) | B1 and B16 planted in milestone 4 | 13.5, 17.1 | Changes |

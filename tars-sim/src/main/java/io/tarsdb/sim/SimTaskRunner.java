@@ -14,12 +14,16 @@ import java.util.function.Consumer;
  */
 public final class SimTaskRunner implements TaskRunner {
 
-    private final SimKernel kernel;
+    private final Scheduler kernel;
     private final RandomSource random;
     private final long minDelayNanos;
     private final long maxDelayNanos;
 
-    public SimTaskRunner(SimKernel kernel, RandomSource random, long minDelayNanos, long maxDelayNanos) {
+    /**
+     * @param kernel where tasks and their results are scheduled: the kernel, or a process, so that a crash
+     *     drops them
+     */
+    public SimTaskRunner(Scheduler kernel, RandomSource random, long minDelayNanos, long maxDelayNanos) {
         this.kernel = kernel;
         this.random = random;
         this.minDelayNanos = minDelayNanos;
