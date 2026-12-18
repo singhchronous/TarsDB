@@ -67,8 +67,10 @@ public interface Storage {
     void createDirectory(String directory) throws IOException;
 
     /**
-     * Atomically renames {@code from} to {@code to}, replacing {@code to} if it exists. Durable after
-     * {@link #syncDirectory} on the directory (or both directories) involved.
+     * Atomically renames the file {@code from} to {@code to}, replacing {@code to} if it exists; or renames
+     * the directory {@code from}, in which case {@code to} must not exist. Durable after {@link #syncDirectory}
+     * on the directory (or both directories) involved. Installing a snapshot renames engine directories
+     * (design 10.5).
      */
     void rename(String from, String to) throws IOException;
 

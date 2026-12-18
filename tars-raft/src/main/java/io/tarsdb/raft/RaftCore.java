@@ -8,6 +8,8 @@ import io.tarsdb.env.RandomSource;
 import io.tarsdb.log.LogRecord;
 import io.tarsdb.raft.Message.AppendEntries;
 import io.tarsdb.raft.Message.AppendEntriesReply;
+import io.tarsdb.raft.Message.InstallSnapshot;
+import io.tarsdb.raft.Message.InstallSnapshotReply;
 import io.tarsdb.raft.Message.RequestVote;
 import io.tarsdb.raft.Message.RequestVoteReply;
 import java.util.ArrayList;
@@ -21,7 +23,13 @@ import java.util.TreeSet;
  * the node must do, but performs no I/O itself. The same code runs in the simulator and in a real node.
  *
  * <p>It covers elections with PreVote (design 8.4), log replication (8.5), the commit rule (8.6),
- * CheckQuorum (8.7), ReadIndex (9.3) and lease reads (9.4).
+ * CheckQuorum (8.7), ReadIndex (9.3), lease reads (9.4), log truncation and snapshots (10).
+ *
+ * <p><b>The log after a snapshot</b> (design 10.1, 10.2). The log holds only the entries after its
+ * <em>snapshot point</em>: an index whose entries, and all before it, the storage engine already holds. The
+ * point's term is kept, because the prevLogTerm check of the next entry needs it. Entries at or below the
+ * point are committed, so they are the same on every node and never needed again here; a follower that
+ * lacks them gets the engine's files instead (design 10.4).
  *
  * <p>Usage: call {@link #step} for each input; then {@link #takeReady} and do what it says, in order:
  * append {@code toPersist}, send {@code sendNow}, send {@code sendAfterSync} once everything appended so
@@ -46,8 +54,10 @@ public final class RaftCore {
     // Durable (design 8.1): changes are written as records before anyone is told.
     private long term;
     private int votedFor; // 0: no one
-    private final List<Entry> log;
-    private final List<Long> prefixHashes; // prefixHashes[i]: a hash of entries 1 to i + 1, see prefixHash()
+    private long snapshotIndex; // the log holds the entries after this one (design 10.2)
+    private long snapshotTerm; // the term of the entry at snapshotIndex; 0 if snapshotIndex is 0
+    private final List<Entry> log; // entries snapshotIndex + 1, snapshotIndex + 2, ...
+    private final List<Long> hashes; // hashes[i]: the sum of entry hashes from the first kept to log[i]
 
     // Volatile, every node.
     private long commitIndex; // highest entry known committed; never moves backward (design 8.5, step 7)
@@ -63,6 +73,7 @@ public final class RaftCore {
     // Volatile, leader (design 8.5, 8.7, 9.3).
     private final TreeMap<Integer, Long> nextIndex = new TreeMap<>();
     private final TreeMap<Integer, Long> matchIndex = new TreeMap<>();
+    private final TreeSet<Integer> snapshotPeers = new TreeSet<>(); // being sent a snapshot (design 10.6)
     private int heartbeatElapsed; // ticks since the last heartbeat
     private int quorumElapsed; // ticks since the last CheckQuorum
     private final TreeSet<Integer> heardFrom = new TreeSet<>(); // peers that replied since then
@@ -81,6 +92,8 @@ public final class RaftCore {
     private final List<Outbound> sendAfterSync = new ArrayList<>();
     private final List<Outbound> sendNow = new ArrayList<>();
     private final List<ReadGrant> readsReady = new ArrayList<>();
+    private final List<Integer> snapshotsNeeded = new ArrayList<>();
+    private final List<Ready.SnapshotChunk> snapshotChunks = new ArrayList<>();
 
     /**
      * @param id this node's id
@@ -111,8 +124,10 @@ public final class RaftCore {
         this.bugs = bugs;
         this.term = recovered.hardState().term();
         this.votedFor = recovered.hardState().votedFor();
+        this.snapshotIndex = recovered.snapshotIndex();
+        this.snapshotTerm = recovered.snapshotTerm();
         this.log = new ArrayList<>();
-        this.prefixHashes = new ArrayList<>();
+        this.hashes = new ArrayList<>();
         for (Entry entry : recovered.entries()) {
             append(entry);
         }
@@ -121,6 +136,12 @@ public final class RaftCore {
             // Only entries durable in this log are applied, and committed entries are never removed.
             throw new IllegalStateException(
                     "the state machine is at index " + appliedIndex + ", but the Raft log ends at " + lastIndex());
+        }
+        if (appliedIndex < snapshotIndex) {
+            // The entries between them are gone from the log, so the state machine can never catch up. A
+            // half-installed snapshot looks like this (planted bug B14, design 10.5).
+            throw new IllegalStateException("the state machine is at index " + appliedIndex
+                    + ", but the Raft log starts after the snapshot at " + snapshotIndex);
         }
         this.appliedIndex = appliedIndex;
         // Anything applied was committed; the recorded commit index may lag (ADR 0040).
@@ -148,14 +169,20 @@ public final class RaftCore {
                 advanceClock(read.nowNanos());
                 readRequest(read.readId(), read.mode());
             }
+            case Input.Compact compact -> compact(compact.index());
+            case Input.SnapshotInstalled installed -> snapshotInstalled(installed.index(), installed.term());
         }
     }
 
     /** What the node must now do; clears it. */
     public Ready takeReady() {
         if (hardStateChanged) {
-            // Written before the entries; replay treats the two kinds independently, so order is free.
-            toPersist.addFirst(RaftRecords.hardState(hardState()));
+            // Written after this step's entries and marks. The log becomes durable in order, so a durable hard
+            // state then vouches only for entries already on disk: its commit index never points at entries a
+            // crash or a failed fsync lost, which a restart would replace with older ones (docs/bugs/0005).
+            // It lands in the segment a mark opens; the node deletes older segments only once it is durable
+            // too (ADR 0049, docs/bugs/0006).
+            toPersist.addLast(RaftRecords.hardState(hardState()));
             hardStateChanged = false;
         }
         // Apply only what is committed and on this node's own disk, so the state machine never runs ahead
@@ -167,11 +194,14 @@ public final class RaftCore {
             committed.add(entryAt(appliedIndex));
         }
         releaseReads();
-        Ready ready = new Ready(toPersist, sendAfterSync, sendNow, committed, readsReady);
+        Ready ready =
+                new Ready(toPersist, sendAfterSync, sendNow, committed, readsReady, snapshotsNeeded, snapshotChunks);
         toPersist.clear();
         sendAfterSync.clear();
         sendNow.clear();
         readsReady.clear();
+        snapshotsNeeded.clear();
+        snapshotChunks.clear();
         return ready;
     }
 
@@ -215,6 +245,8 @@ public final class RaftCore {
             case RequestVoteReply reply -> onRequestVoteReply(from, reply);
             case AppendEntries append -> onAppendEntries(from, append);
             case AppendEntriesReply reply -> onAppendEntriesReply(from, reply);
+            case InstallSnapshot install -> onInstallSnapshot(from, install);
+            case InstallSnapshotReply reply -> onInstallSnapshotReply(from, reply);
         }
     }
 
@@ -342,6 +374,7 @@ public final class RaftCore {
         quorumElapsed = 0;
         nextIndex.clear();
         matchIndex.clear();
+        snapshotPeers.clear();
         echoedContext.clear();
         roundSentAt.clear();
         hasLease = false;
@@ -364,6 +397,7 @@ public final class RaftCore {
         }
         role = Role.FOLLOWER;
         leaderId = leader;
+        snapshotPeers.clear();
         // Reads waiting on this node's leadership can no longer be answered here; the node tells clients.
         readsWaitingForTerm.clear();
         pendingReads.clear();
@@ -402,7 +436,16 @@ public final class RaftCore {
     private static final int ENTRY_HEADER_BYTES = 16; // term and index, 8 bytes each
 
     private void sendAppend(int peer) {
+        if (snapshotPeers.contains(peer)) {
+            return; // design 10.6: no entries while a snapshot is on its way; its chunks keep the peer in touch
+        }
         long next = nextIndex.get(peer);
+        if (next <= snapshotIndex) {
+            // design 10.4: the entries this follower needs next are deleted; it needs the engine's files
+            snapshotPeers.add(peer);
+            snapshotsNeeded.add(peer);
+            return;
+        }
         long prev = next - 1;
         List<Entry> entries = new ArrayList<>();
         long bytes = 0;
@@ -428,6 +471,14 @@ public final class RaftCore {
         // design 9.3, step 4: any answer in this term shows the follower still knows this node as leader
         echoedContext.merge(from, reply.readContext(), Math::max);
         renewLease();
+        if (snapshotPeers.contains(from)) {
+            // A late answer to an earlier request: the snapshot decides where this follower goes next.
+            if (reply.success()) {
+                matchIndex.put(from, Math.max(matchIndex.get(from), reply.matchIndex()));
+                advanceCommit();
+            }
+            return;
+        }
         if (reply.success()) {
             // Replies can arrive out of order: keep the larger match (design 8.5).
             long match = Math.max(matchIndex.get(from), reply.matchIndex());
@@ -499,16 +550,33 @@ public final class RaftCore {
         leaderContactElapsed = 0;
 
         long prev = append.prevLogIndex();
+        long prevTerm = append.prevLogTerm();
+        long lastNew = prev + append.entries().size();
+        List<Entry> entries = append.entries();
+        if (prev < snapshotIndex) {
+            // design 10.6: entries up to the snapshot point are committed, so they match the leader's; skip them
+            int skip = (int) Math.min(entries.size(), snapshotIndex - prev);
+            if (skip > 0) {
+                prevTerm = entries.get(skip - 1).term();
+            }
+            entries = entries.subList(skip, entries.size());
+            prev += skip;
+            if (prev < snapshotIndex) {
+                // Everything this request carries is already in the engine, durably.
+                accept(from, append, lastNew);
+                return;
+            }
+        }
         if (prev > lastIndex()) {
             // Step 3: no entry there; ask for what comes after this log's end.
             reject(from, append, lastIndex() + 1, 0);
             return;
         }
-        if (termAt(prev) != append.prevLogTerm()) {
+        if (termAt(prev) != prevTerm) {
             // Step 4: a different entry there; report its term and where that term starts.
             long conflictTerm = termAt(prev);
             long first = prev;
-            while (first > 1 && termAt(first - 1) == conflictTerm) {
+            while (first > snapshotIndex + 1 && termAt(first - 1) == conflictTerm) {
                 first--;
             }
             reject(from, append, first, conflictTerm);
@@ -516,8 +584,7 @@ public final class RaftCore {
         }
         // Step 5: delete only at a real conflict, then append what is missing. A late, shorter request
         // must not cut off newer entries that are already correct.
-        long lastNew = prev + append.entries().size();
-        for (Entry entry : append.entries()) {
+        for (Entry entry : entries) {
             if (entry.index() <= lastIndex()) {
                 if (termAt(entry.index()) == entry.term()) {
                     continue;
@@ -529,6 +596,11 @@ public final class RaftCore {
         if (bugs.isOn(PlantedBug.B3) && lastIndex() > lastNew) {
             truncateFrom(lastNew + 1); // B3: trusts the request's length, so an old one deletes newer entries
         }
+        accept(from, append, lastNew);
+    }
+
+    /** Steps 6 and 7 of a successful AppendEntries: everything up to {@code lastNew} matches the leader's log. */
+    private void accept(int from, AppendEntries append, long lastNew) {
         // Step 6: success, sent only once everything appended so far is durable.
         Outbound reply = new Outbound(from, new AppendEntriesReply(term, true, lastNew, 0, 0, append.readContext()));
         if (bugs.isOn(PlantedBug.B4)) {
@@ -540,6 +612,103 @@ public final class RaftCore {
         if (append.leaderCommit() > commitIndex) {
             commitIndex = Math.max(commitIndex, Math.min(append.leaderCommit(), lastNew));
         }
+    }
+
+    // ---- Snapshots (design 10) ----
+
+    /**
+     * design 10.4, follower: a chunk of a snapshot. The node stores it and answers; the core only checks that
+     * it comes from the current leader, and treats it like a heartbeat.
+     */
+    private void onInstallSnapshot(int from, InstallSnapshot install) {
+        if (install.term() < term) {
+            sendNow.add(new Outbound(from, new InstallSnapshotReply(term, install.lastIncludedIndex(), 0, false)));
+            return;
+        }
+        if (role == Role.LEADER) {
+            return; // two leaders in one term: the checker reports it
+        }
+        if (role != Role.FOLLOWER || leaderId != install.leaderId()) {
+            becomeFollower(term, install.leaderId());
+        }
+        resetElectionTimer();
+        leaderContactElapsed = 0;
+        if (install.lastIncludedIndex() <= commitIndex) {
+            // design 10.6: this node already has everything in it; the leader may send entries after it
+            sendNow.add(new Outbound(from, new InstallSnapshotReply(term, install.lastIncludedIndex(), 0, true)));
+            return;
+        }
+        snapshotChunks.add(new Ready.SnapshotChunk(from, install));
+    }
+
+    /** design 10.4, leader: the transfer is over once the follower says it is done. */
+    private void onInstallSnapshotReply(int from, InstallSnapshotReply reply) {
+        if (role != Role.LEADER || reply.term() != term) {
+            return;
+        }
+        heardFrom.add(from); // the follower is alive and follows this leader (design 8.7)
+        if (reply.done() && snapshotPeers.remove(from)) {
+            // Its engine holds everything up to the snapshot: send what comes after. The match is left alone,
+            // because a follower that already had the data may not have it on disk yet; its next AppendEntries
+            // success says what it holds.
+            nextIndex.put(from, Math.max(nextIndex.get(from), reply.lastIncludedIndex() + 1));
+            sendAppend(from);
+        }
+    }
+
+    /**
+     * design 10.2: the engine holds every entry up to {@code index} durably, they are committed, and the node
+     * judges them old enough, so the log forgets them. A SNAPSHOT_MARK records the new start, and the hard state
+     * is written again beside it, so the segments before it can be deleted whole (ADR 0049).
+     */
+    private void compact(long index) {
+        if (index <= snapshotIndex) {
+            return;
+        }
+        if (index > appliedIndex || index > commitIndex) {
+            throw new IllegalArgumentException(
+                    "cannot compact to " + index + ": applied " + appliedIndex + ", committed " + commitIndex);
+        }
+        long newTerm = termAt(index);
+        dropThrough(index);
+        snapshotTerm = newTerm;
+        toPersist.add(RaftRecords.snapshotMark(index, newTerm));
+        persistHardState();
+    }
+
+    /**
+     * design 10.5, step 3: the engine now holds a snapshot as of {@code index}. If this log has the entry at
+     * {@code index} with the same term, the entries after it are kept, as the Raft paper specifies; otherwise
+     * the whole log was a different history and is dropped.
+     */
+    private void snapshotInstalled(long index, long installedTerm) {
+        if (index <= snapshotIndex) {
+            return;
+        }
+        if (index <= lastIndex() && termAt(index) == installedTerm) {
+            dropThrough(index);
+            durableIndex = Math.max(durableIndex, index);
+        } else {
+            log.clear();
+            hashes.clear();
+            snapshotIndex = index;
+            durableIndex = index; // the engine holds it durably; nothing after it does
+        }
+        snapshotTerm = installedTerm;
+        commitIndex = Math.max(commitIndex, index);
+        appliedIndex = Math.max(appliedIndex, index);
+        toPersist.add(RaftRecords.snapshotMark(index, installedTerm));
+        persistHardState();
+    }
+
+    /** Forgets the entries up to {@code index}, which this log holds, and makes it the snapshot point. */
+    private void dropThrough(long index) {
+        int dropped = (int) (index - snapshotIndex);
+        long droppedHash = hashes.get(dropped - 1);
+        log.subList(0, dropped).clear();
+        hashes.subList(0, dropped).clear();
+        hashes.replaceAll(h -> h - droppedHash);
+        snapshotIndex = index;
     }
 
     private void reject(int to, AppendEntries append, long conflictIndex, long conflictTerm) {
@@ -671,9 +840,9 @@ public final class RaftCore {
         if (entry.index() != lastIndex() + 1) {
             throw new IllegalStateException("entry " + entry.index() + " after " + lastIndex());
         }
-        long previous = prefixHashes.isEmpty() ? 0 : prefixHashes.getLast();
+        long previous = hashes.isEmpty() ? 0 : hashes.getLast();
         log.add(entry);
-        prefixHashes.add(mix(previous, entry.index(), entry.term()));
+        hashes.add(previous + entryHash(entry.index(), entry.term()));
     }
 
     /**
@@ -681,13 +850,17 @@ public final class RaftCore {
      * entry record written at this index does the same at replay (ADR 0009).
      */
     private void truncateFrom(long index) {
-        log.subList((int) index - 1, log.size()).clear();
-        prefixHashes.subList((int) index - 1, prefixHashes.size()).clear();
+        if (index <= snapshotIndex) {
+            throw new IllegalStateException("entry " + index + " is committed, in the snapshot at " + snapshotIndex);
+        }
+        int position = (int) (index - snapshotIndex - 1);
+        log.subList(position, log.size()).clear();
+        hashes.subList(position, hashes.size()).clear();
         durableIndex = Math.min(durableIndex, index - 1);
     }
 
     private long lastIndexOfTerm(long wanted) {
-        for (long i = lastIndex(); i >= 1; i--) {
+        for (long i = lastIndex(); i >= Math.max(1, snapshotIndex); i--) {
             long here = termAt(i);
             if (here == wanted) {
                 return i;
@@ -699,10 +872,16 @@ public final class RaftCore {
         return 0;
     }
 
-    private static long mix(long previous, long index, long entryTerm) {
-        long h = previous * 0x9E3779B97F4A7C15L + index;
-        h = (h ^ (h >>> 31)) * 0xBF58476D1CE4E5B9L + entryTerm;
-        return h ^ (h >>> 29);
+    /**
+     * A well-mixed hash of one entry's index and term. Summed over a range of the log, it fingerprints that
+     * range, and a sum can be split: the range (a, b] is hash(b) minus hash(a). So a checker can compare logs
+     * that start at different snapshot points (ADR 0049).
+     */
+    public static long entryHash(long index, long entryTerm) {
+        long h = index * 0x9E3779B97F4A7C15L + entryTerm;
+        h = (h ^ (h >>> 31)) * 0xBF58476D1CE4E5B9L;
+        h = (h ^ (h >>> 27)) * 0x94D049BB133111EBL;
+        return h ^ (h >>> 31);
     }
 
     private void persistHardState() {
@@ -761,31 +940,63 @@ public final class RaftCore {
         return bytes;
     }
 
-    /** The log, as this node holds it in memory. */
+    /** The log after the snapshot point, as this node holds it in memory. */
     public List<Entry> log() {
         return List.copyOf(log);
     }
 
-    /** The entry at {@code index}, 1 to {@link #lastIndex()}. */
-    public Entry entryAt(long index) {
-        return log.get((int) index - 1);
+    /** Every entry up to here is in the storage engine and gone from the log; 0 if none is (design 10.2). */
+    public long snapshotIndex() {
+        return snapshotIndex;
     }
 
-    /** The term of the entry at {@code index}; 0 for index 0, before the first entry. */
-    public long termAt(long index) {
-        return index == 0 ? 0 : log.get((int) index - 1).term();
+    /** The term of the entry at {@link #snapshotIndex()}; 0 if that is 0. */
+    public long snapshotTerm() {
+        return snapshotTerm;
+    }
+
+    /** True while this leader sends {@code peer} a snapshot rather than entries (design 10.6). */
+    public boolean sendingSnapshotTo(int peer) {
+        return snapshotPeers.contains(peer);
+    }
+
+    /** The entry at {@code index}, after the snapshot point and up to {@link #lastIndex()}. */
+    public Entry entryAt(long index) {
+        if (index <= snapshotIndex) {
+            throw new IllegalArgumentException("entry " + index + " is in the snapshot at " + snapshotIndex);
+        }
+        return log.get((int) (index - snapshotIndex - 1));
     }
 
     /**
-     * A hash of the index and term of every entry from 1 to {@code index}. Two logs with equal prefix hashes
-     * at an index almost surely agree up to it, which lets a checker compare logs in constant time.
+     * The term of the entry at {@code index}, from the snapshot point to {@link #lastIndex()}; 0 for index 0,
+     * before the first entry.
      */
-    public long prefixHash(long index) {
-        return index == 0 ? 0 : prefixHashes.get((int) index - 1);
+    public long termAt(long index) {
+        if (index == snapshotIndex) {
+            return snapshotTerm;
+        }
+        return entryAt(index).term();
+    }
+
+    /**
+     * The sum of {@link #entryHash} over the entries after the snapshot point, up to {@code index}; 0 at the
+     * snapshot point. Two logs whose sums agree over a range almost surely hold the same entries there, which
+     * lets a checker compare logs in constant time (ADR 0043, ADR 0049).
+     */
+    public long hashAfterSnapshot(long index) {
+        if (index == snapshotIndex) {
+            return 0;
+        }
+        if (index < snapshotIndex || index > lastIndex()) {
+            throw new IllegalArgumentException(
+                    "index " + index + " is outside the log (" + snapshotIndex + ", " + lastIndex() + "]");
+        }
+        return hashes.get((int) (index - snapshotIndex - 1));
     }
 
     public long lastIndex() {
-        return log.size();
+        return snapshotIndex + log.size();
     }
 
     public long lastTerm() {

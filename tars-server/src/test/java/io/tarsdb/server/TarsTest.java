@@ -8,6 +8,7 @@ import io.tarsdb.common.PlantedBugs;
 import io.tarsdb.envreal.EventLoop;
 import io.tarsdb.envreal.RealStorage;
 import io.tarsdb.envreal.ThreadTaskRunner;
+import io.tarsdb.node.CheckpointDescription;
 import io.tarsdb.storage.CompactionOptions;
 import io.tarsdb.storage.LsmEngine;
 import io.tarsdb.storage.WriteBatch;
@@ -133,6 +134,49 @@ class TarsTest {
         Output verify = tars("verify", data.toString());
         assertEquals(1, verify.status(), verify.text());
         assertTrue(verify.text().contains("DAMAGED " + table.getFileName()), verify.text());
+    }
+
+    @Test
+    void verifyChecksACheckpointAgainstItsDescription() throws Exception {
+        // design 10.3: a checkpoint is hard links to the engine's SSTables, its own manifest, and a description
+        withEngine(engine -> {
+            for (int i = 1; i <= 3_000; i++) {
+                engine.write(WriteBatch.of(new WriteBatch.Put(key(i), Bytes.ofUtf8("value-" + i))), i);
+            }
+        });
+        Files.createDirectories(data.resolve("checkpoints"));
+        CountDownLatch taken = new CountDownLatch(1);
+        withEngine(engine -> {
+            engine.flush();
+        });
+        withEngine(engine -> engine.checkpoint("checkpoints/1", outcome -> {
+            try {
+                LsmEngine.Checkpoint c =
+                        ((io.tarsdb.env.TaskRunner.Outcome.Success<LsmEngine.Checkpoint>) outcome).value();
+                RealStorage storage = new RealStorage(data);
+                CheckpointDescription.describe(storage, c.directory(), c.sequence(), 1, c.files())
+                        .write(storage, c.directory());
+                taken.countDown();
+            } catch (IOException e) {
+                throw new AssertionError(e);
+            }
+        }));
+        assertTrue(taken.await(30, TimeUnit.SECONDS), "no checkpoint");
+        Output clean = tars("verify", data.toString());
+        assertEquals(0, clean.status(), clean.text());
+        assertTrue(clean.text().contains("ok      checkpoints/1: checkpoint at index 3000"), clean.text());
+
+        Path linked;
+        try (Stream<Path> files = Files.list(data.resolve("checkpoints/1"))) {
+            linked = files.filter(p -> p.toString().endsWith(".sst"))
+                    .sorted()
+                    .toList()
+                    .getLast();
+        }
+        Files.delete(linked); // the engine's own link to the same file stays
+        Output damaged = tars("verify", data.toString());
+        assertEquals(1, damaged.status(), damaged.text());
+        assertTrue(damaged.text().contains("DAMAGED checkpoints/1"), damaged.text());
     }
 
     @Test

@@ -2,6 +2,7 @@ package io.tarsdb.sim.cli;
 
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.node.RaftNode;
 import io.tarsdb.sim.ClusterSimulation;
 import io.tarsdb.sim.FaultPlan;
 import io.tarsdb.sim.Minimizer;
@@ -105,6 +106,29 @@ public final class TarsSim {
                 "%d seeds, %d failed, %d operations, %.1f s on %d threads%n",
                 results.size(), failed, operations, millis / 1000.0, threads);
         byChecker.forEach((checker, n) -> out.println("  " + checker + ": " + n));
+        // design 14.5: how often the rare paths ran; a count of zero means a path went untested
+        RaftNode.Counters c = RaftNode.Counters.ZERO;
+        long diskFaults = 0;
+        long lostNodes = 0;
+        for (ClusterSimulation.Result r : results) {
+            c = c.plus(r.snapshots());
+            diskFaults += r.diskFaults();
+            lostNodes += r.lostNodes();
+        }
+        out.printf(
+                "snapshots: %d installed, %d install recoveries, %d sent, %d checkpoints, %d chunks resent,"
+                        + " %d transfers restarted; log: %d truncations, %d segment drops;"
+                        + " disk faults: %d, nodes lost to bit flips: %d%n",
+                c.installs(),
+                c.installRecoveries(),
+                c.snapshotsSent(),
+                c.checkpoints(),
+                c.chunksResent(),
+                c.transfersRestarted(),
+                c.logTruncations(),
+                c.segmentDrops(),
+                diskFaults,
+                lostNodes);
         if (failed > 0) {
             out.println("replay one with: tars-sim replay --seed N" + bugFlag(bugs));
         }

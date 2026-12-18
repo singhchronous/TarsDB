@@ -87,6 +87,8 @@ class RaftCoreTest {
 
         final TreeMap<Integer, List<Entry>> applied = new TreeMap<>();
         final TreeMap<Integer, List<Long>> readsReady = new TreeMap<>();
+        final List<Integer> snapshotsNeeded = new ArrayList<>();
+        final List<Ready.SnapshotChunk> chunks = new ArrayList<>();
 
         void collect(RaftCore core) {
             Ready ready = core.takeReady();
@@ -100,6 +102,8 @@ class RaftCoreTest {
             for (ReadGrant grant : ready.readsReady()) {
                 readsReady.computeIfAbsent(core.id(), k -> new ArrayList<>()).add(grant.readId());
             }
+            snapshotsNeeded.addAll(ready.snapshotsNeeded());
+            chunks.addAll(ready.snapshotChunks());
             if (!ready.toPersist().isEmpty()) {
                 core.step(new Input.LogSynced(core.lastIndex()));
                 collect(core);
@@ -414,5 +418,192 @@ class RaftCoreTest {
         List<Outbound> all = new ArrayList<>(ready.sendNow());
         all.addAll(ready.sendAfterSync());
         return all.stream().anyMatch(o -> o.message() instanceof RequestVoteReply r && r.granted());
+    }
+
+    // ---- Snapshots (design 10) ----
+
+    /** A three-node cluster with a leader and {@code count} more entries committed everywhere. */
+    private static Cluster clusterWithEntries(int count) {
+        Cluster cluster = new Cluster(3, PlantedBugs.none());
+        cluster.ticks(OPTIONS.electionTicksMax() + 5);
+        RaftCore leader = cluster.leaders().getFirst();
+        for (int i = 0; i < count; i++) {
+            leader.step(new Input.Propose(Bytes.ofUtf8("put " + i)));
+            cluster.collect(leader);
+            cluster.deliver();
+        }
+        cluster.ticks(OPTIONS.heartbeatTicks());
+        return cluster;
+    }
+
+    @Test
+    void theHardStateFollowsTheEntriesItsCommitIndexCovers() {
+        // docs/bugs/0005: a durable commit index must never point at entries not yet on disk before it
+        Cluster cluster = clusterWithEntries(4);
+        RaftCore leader = cluster.leaders().getFirst();
+        RaftCore follower = cluster.cores.values().stream()
+                .filter(n -> n != leader)
+                .findFirst()
+                .orElseThrow();
+        long next = follower.lastIndex() + 1;
+        long newTerm = leader.term() + 1; // a new term and a new commit index: the hard state changes
+        follower.step(new Input.Receive(
+                leader.id(),
+                new Message.AppendEntries(
+                        newTerm,
+                        leader.id(),
+                        follower.lastIndex(),
+                        follower.termAt(follower.lastIndex()),
+                        List.of(new Entry(newTerm, next, Bytes.EMPTY)),
+                        next,
+                        0)));
+        assertEquals(next, follower.commitIndex());
+        assertEquals(
+                List.of(RaftRecords.ENTRY, RaftRecords.HARD_STATE),
+                follower.takeReady().toPersist().stream().map(r -> r.type()).toList(),
+                "the entry first: a hard state on disk then means the entry it commits is too");
+    }
+
+    @Test
+    void compactingForgetsAppliedEntriesAndWritesAMarkWithTheHardState() {
+        Cluster cluster = clusterWithEntries(4);
+        RaftCore leader = cluster.leaders().getFirst();
+        long last = leader.lastIndex();
+        long hashBefore = leader.hashAfterSnapshot(last) - leader.hashAfterSnapshot(3);
+        leader.step(new Input.Compact(3));
+        Ready ready = leader.takeReady();
+        assertEquals(3, leader.snapshotIndex());
+        assertEquals(leader.termAt(3), leader.snapshotTerm());
+        assertEquals(last, leader.lastIndex(), "only the front of the log goes");
+        assertEquals(4, leader.log().getFirst().index());
+        assertEquals(hashBefore, leader.hashAfterSnapshot(last), "hashes of what remains are unchanged");
+        assertEquals(
+                List.of(RaftRecords.SNAPSHOT_MARK, RaftRecords.HARD_STATE),
+                ready.toPersist().stream().map(r -> r.type()).toList(),
+                "the hard state follows the mark into its new segment, so older segments can be deleted (ADR 0049)");
+    }
+
+    @Test
+    void aFollowerBehindTheLeadersSnapshotGetsASnapshotAndThenEntriesAgain() {
+        Cluster cluster = clusterWithEntries(0);
+        RaftCore leader = cluster.leaders().getFirst();
+        int lagging = cluster.cores.keySet().stream()
+                .filter(id -> id != leader.id())
+                .findFirst()
+                .orElseThrow();
+        cluster.isolate(lagging);
+        for (int i = 0; i < 5; i++) {
+            leader.step(new Input.Propose(Bytes.ofUtf8("put " + i)));
+            cluster.collect(leader);
+            cluster.deliver();
+        }
+        cluster.ticks(OPTIONS.heartbeatTicks());
+        long compactTo = leader.commitIndex();
+        leader.step(new Input.Compact(compactTo));
+        cluster.collect(leader);
+        cluster.heal();
+        cluster.sent.clear();
+        cluster.ticks(2 * OPTIONS.heartbeatTicks());
+        assertEquals(List.of(lagging), cluster.snapshotsNeeded, "asked once");
+        assertTrue(leader.sendingSnapshotTo(lagging));
+        cluster.ticks(2 * OPTIONS.heartbeatTicks());
+        long appends = cluster.sent.stream()
+                .filter(m -> m instanceof AppendEntries ae && ae.leaderId() == leader.id())
+                .count();
+        assertEquals(4, appends, "four heartbeat rounds, each reaching only the follower not getting a snapshot");
+
+        // The node sends the files; here, one chunk that is also the last.
+        RaftCore follower = cluster.cores.get(lagging);
+        Message.InstallSnapshot chunk = new Message.InstallSnapshot(
+                leader.term(), leader.id(), compactTo, leader.snapshotTerm(), "CHECKPOINT", 0, Bytes.EMPTY, true);
+        follower.step(new Input.Receive(leader.id(), chunk));
+        cluster.collect(follower);
+        assertEquals(List.of(new Ready.SnapshotChunk(leader.id(), chunk)), cluster.chunks);
+        follower.step(new Input.SnapshotInstalled(compactTo, leader.snapshotTerm()));
+        cluster.collect(follower);
+        assertEquals(compactTo, follower.snapshotIndex());
+        assertEquals(compactTo, follower.commitIndex());
+        assertEquals(compactTo, follower.appliedIndex());
+        leader.step(new Input.Receive(lagging, new Message.InstallSnapshotReply(leader.term(), compactTo, 1, true)));
+        cluster.collect(leader);
+        cluster.deliver();
+        assertFalse(leader.sendingSnapshotTo(lagging));
+        cluster.ticks(OPTIONS.heartbeatTicks());
+        assertEquals(leader.lastIndex(), follower.lastIndex(), "entries after the snapshot followed it");
+        assertEquals(leader.hashAfterSnapshot(leader.lastIndex()), follower.hashAfterSnapshot(follower.lastIndex()));
+    }
+
+    @Test
+    void installingASnapshotKeepsTheEntriesAfterItOnlyIfTheTermsAgree() {
+        List<Entry> five =
+                List.of(entry(1, 1, "a"), entry(1, 2, "b"), entry(1, 3, "c"), entry(2, 4, "d"), entry(2, 5, "e"));
+        RaftCore same = new RaftCore(
+                2,
+                List.of(1, 2, 3),
+                OPTIONS,
+                new RaftRecords.Recovered(new HardState(2, 0, 0), five),
+                0,
+                random(2),
+                PlantedBugs.none());
+        same.step(new Input.SnapshotInstalled(3, 1));
+        assertEquals(List.of(entry(2, 4, "d"), entry(2, 5, "e")), same.log());
+        assertEquals(5, same.lastIndex());
+
+        RaftCore other = new RaftCore(
+                2,
+                List.of(1, 2, 3),
+                OPTIONS,
+                new RaftRecords.Recovered(new HardState(2, 0, 0), five),
+                0,
+                random(2),
+                PlantedBugs.none());
+        other.step(new Input.SnapshotInstalled(3, 2)); // the entry at 3 is of term 1: another history
+        assertEquals(List.of(), other.log());
+        assertEquals(3, other.lastIndex());
+        assertEquals(2, other.lastTerm());
+        assertEquals(3, other.durableIndex(), "nothing after the snapshot is on disk any more");
+    }
+
+    @Test
+    void aFollowerAnswersASnapshotItAlreadyHasAtOnce() {
+        RaftCore follower = new RaftCore(
+                2,
+                List.of(1, 2, 3),
+                OPTIONS,
+                new RaftRecords.Recovered(new HardState(1, 0, 2), List.of(entry(1, 1, "a"), entry(1, 2, "b"))),
+                0,
+                random(2),
+                PlantedBugs.none());
+        follower.step(
+                new Input.Receive(1, new Message.InstallSnapshot(1, 1, 2, 1, "CHECKPOINT", 0, Bytes.EMPTY, false)));
+        Ready ready = follower.takeReady();
+        assertEquals(List.of(), ready.snapshotChunks(), "design 10.6: at or below its commit index");
+        assertEquals(List.of(new Outbound(1, new Message.InstallSnapshotReply(1, 2, 0, true))), ready.sendNow());
+    }
+
+    @Test
+    void aFollowerSkipsEntriesItsSnapshotAlreadyHolds() {
+        RaftCore follower = new RaftCore(
+                2,
+                List.of(1, 2, 3),
+                OPTIONS,
+                new RaftRecords.Recovered(new HardState(2, 0, 5), 5, 2, List.of()),
+                5,
+                random(2),
+                PlantedBugs.none());
+        List<Entry> fourToSeven = List.of(entry(2, 4, "d"), entry(2, 5, "e"), entry(2, 6, "f"), entry(2, 7, "g"));
+        follower.step(new Input.Receive(1, new AppendEntries(2, 1, 3, 2, fourToSeven, 6, 0)));
+        Ready ready = follower.takeReady();
+        assertEquals(List.of(entry(2, 6, "f"), entry(2, 7, "g")), follower.log());
+        assertEquals(
+                List.of(new Outbound(1, new Message.AppendEntriesReply(2, true, 7, 0, 0, 0))), ready.sendAfterSync());
+        assertEquals(6, follower.commitIndex());
+
+        follower.step(new Input.Receive(1, new AppendEntries(2, 1, 1, 1, List.of(entry(2, 2, "b")), 6, 0)));
+        assertEquals(
+                List.of(new Outbound(1, new Message.AppendEntriesReply(2, true, 2, 0, 0, 0))),
+                follower.takeReady().sendAfterSync(),
+                "an old request inside the snapshot matches as far as it goes");
+        assertEquals(7, follower.lastIndex());
     }
 }

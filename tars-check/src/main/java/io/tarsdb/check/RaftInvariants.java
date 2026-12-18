@@ -29,42 +29,67 @@ import java.util.TreeMap;
  *       claims is on disk.
  * </ul>
  *
- * <p>Logs are compared by prefix hashes ({@link LogView#prefixHash}), so each check costs little however long
- * the logs grow (ADR 0043).
+ * <p>Logs are compared by hashes, so each check costs little however long the logs grow (ADR 0043). A log
+ * may start after a snapshot point (design 10.2), and nodes' points differ, so a log's hash covers only the
+ * entries after its point; the entries up to the point are committed, and the checker keeps the hash of the
+ * committed log at every index, so it can extend any node's hash back to index 1 (ADR 0049).
  */
 public final class RaftInvariants {
 
-    /** A node's log as the checker sees it. Index 0 is before the first entry: term 0, hash 0. */
+    /**
+     * A node's log as the checker sees it: the entries after its snapshot point. Index 0 is before the first
+     * entry: term 0.
+     */
     public interface LogView {
+
+        /** Every entry up to here is committed, in the storage engine, and gone from the log; 0 if none. */
+        long snapshotIndex();
+
         long lastIndex();
 
+        /** The term at {@code index}, from {@link #snapshotIndex()} to {@link #lastIndex()}. */
         long termAt(long index);
 
-        /** A hash of the index and term of every entry from 1 to {@code index}; equal on equal prefixes. */
-        long prefixHash(long index);
+        /**
+         * The sum of a hash of each entry's index and term, over the entries after the snapshot point up to
+         * {@code index}; 0 at the snapshot point. Every view in one run must hash entries the same way.
+         */
+        long hashAfterSnapshot(long index);
 
-        /** A view of a list of entries, oldest first: for tests. */
+        /** A view of a list of entries from index 1, oldest first: for tests. */
         static LogView of(List<EntryId> entries) {
+            return of(0, 0, entries);
+        }
+
+        /** A view of a log after a snapshot point: for tests. */
+        static LogView of(long snapshotIndex, long snapshotTerm, List<EntryId> entries) {
             List<Long> hashes = new ArrayList<>();
             long h = 0;
             for (EntryId entry : entries) {
-                h = h * 31 + entry.index() * 1_000_003 + entry.term();
+                h += entry.index() * 1_000_003 + entry.term() * 7_919 + 17;
                 hashes.add(h);
             }
             return new LogView() {
                 @Override
+                public long snapshotIndex() {
+                    return snapshotIndex;
+                }
+
+                @Override
                 public long lastIndex() {
-                    return entries.size();
+                    return snapshotIndex + entries.size();
                 }
 
                 @Override
                 public long termAt(long index) {
-                    return index == 0 ? 0 : entries.get((int) index - 1).term();
+                    return index == snapshotIndex
+                            ? snapshotTerm
+                            : entries.get((int) (index - snapshotIndex - 1)).term();
                 }
 
                 @Override
-                public long prefixHash(long index) {
-                    return index == 0 ? 0 : hashes.get((int) index - 1);
+                public long hashAfterSnapshot(long index) {
+                    return index == snapshotIndex ? 0 : hashes.get((int) (index - snapshotIndex - 1));
                 }
             };
         }
@@ -84,8 +109,8 @@ public final class RaftInvariants {
 
     private record LeaderLog(long term, long lastIndex, long hash) {}
 
-    /** An index seen committed: its prefix hash and the term of the node that reported it. */
-    private record Committed(long hash, long reportedInTerm) {}
+    /** A new highest commit index: the term of the node that reported it. */
+    private record Committed(long reportedInTerm) {}
 
     private record Applied(long term, Bytes command, int node) {}
 
@@ -96,9 +121,25 @@ public final class RaftInvariants {
     private final TreeMap<Integer, LeaderLog> leaderLogs = new TreeMap<>();
     private final TreeMap<String, Integer> votes = new TreeMap<>(); // "voter/term" -> candidate
     private final TreeMap<Long, Committed> committed = new TreeMap<>(); // by index; each a new highest
+    private final List<Long> committedHashes = new ArrayList<>(List.of(0L)); // [i]: committed log 1 to i
     private final TreeMap<Long, Applied> applied = new TreeMap<>(); // the first entry applied at each index
     private final TreeMap<String, List<Long>> matched = new TreeMap<>(); // log pairs last found consistent
     private long checks;
+
+    /**
+     * The hash of {@code log} from index 1 to {@code index}: below its snapshot point, the committed log's;
+     * above it, the committed log's up to the point plus the node's own after it.
+     */
+    private long prefix(int node, LogView log, long index) {
+        long base = Math.min(index, log.snapshotIndex());
+        if (base >= committedHashes.size()) {
+            throw new InvariantViolation(
+                    "state machine safety: node " + node + " holds a snapshot up to index " + log.snapshotIndex()
+                            + ", but only " + (committedHashes.size() - 1) + " entries were ever committed");
+        }
+        long hash = committedHashes.get((int) base);
+        return index <= log.snapshotIndex() ? hash : hash + log.hashAfterSnapshot(index);
+    }
 
     /** Checks the running nodes after an event. */
     public void check(List<NodeView> nodes) {
@@ -147,17 +188,17 @@ public final class RaftInvariants {
         LeaderLog before = leaderLogs.get(node.id());
         if (before != null
                 && before.term() == node.term()
-                && (log.lastIndex() < before.lastIndex() || log.prefixHash(before.lastIndex()) != before.hash())) {
+                && (log.lastIndex() < before.lastIndex()
+                        || prefix(node.id(), log, before.lastIndex()) != before.hash())) {
             throw new InvariantViolation("leader append-only: node " + node.id() + "'s log of " + before.lastIndex()
                     + " entries changed during term " + node.term() + "; it now has " + log.lastIndex());
         }
-        leaderLogs.put(node.id(), new LeaderLog(node.term(), log.lastIndex(), log.prefixHash(log.lastIndex())));
+        leaderLogs.put(node.id(), new LeaderLog(node.term(), log.lastIndex(), prefix(node.id(), log, log.lastIndex())));
         // Leader completeness: the highest index committed in an earlier term must be in this log.
         for (Map.Entry<Long, Committed> c : committed.descendingMap().entrySet()) {
             if (c.getValue().reportedInTerm() < node.term()) {
                 long index = c.getKey();
-                if (log.lastIndex() < index
-                        || log.prefixHash(index) != c.getValue().hash()) {
+                if (log.lastIndex() < index || prefix(node.id(), log, index) != committedHashes.get((int) index)) {
                     throw new InvariantViolation("leader completeness: node " + node.id() + " leads term " + node.term()
                             + " without the committed entry at index " + index);
                 }
@@ -173,9 +214,14 @@ public final class RaftInvariants {
             throw new InvariantViolation(
                     "monotonic commit: node " + node.id() + " went from commit index " + previous + " to " + commit);
         }
-        if (commit > node.log().lastIndex()) {
+        LogView log = node.log();
+        if (commit > log.lastIndex()) {
             throw new InvariantViolation("monotonic commit: node " + node.id() + " has commit index " + commit
-                    + " but its log ends at " + node.log().lastIndex());
+                    + " but its log ends at " + log.lastIndex());
+        }
+        if (log.snapshotIndex() > commit) {
+            throw new InvariantViolation("state machine safety: node " + node.id() + "'s snapshot reaches index "
+                    + log.snapshotIndex() + ", past its commit index " + commit + " (design 10.6)");
         }
         if (node.appliedIndex() > commit) {
             throw new InvariantViolation("applied is committed: node " + node.id() + " applied up to "
@@ -184,14 +230,17 @@ public final class RaftInvariants {
         if (commit == 0) {
             return;
         }
-        Map.Entry<Long, Committed> known = committed.floorEntry(commit);
-        if (known != null
-                && node.log().prefixHash(known.getKey()) != known.getValue().hash()) {
+        long highest = committedHashes.size() - 1;
+        long known = Math.min(commit, highest);
+        if (known > log.snapshotIndex() && prefix(node.id(), log, known) != committedHashes.get((int) known)) {
             throw new InvariantViolation("state machine safety: node " + node.id() + " has committed up to " + commit
-                    + ", but its log differs from what was committed before at index " + known.getKey());
+                    + ", but its log differs from what was committed before, at or below index " + known);
         }
-        if (committed.isEmpty() || commit > committed.lastKey()) {
-            committed.put(commit, new Committed(node.log().prefixHash(commit), node.term()));
+        if (commit > highest) {
+            for (long i = highest + 1; i <= commit; i++) {
+                committedHashes.add(prefix(node.id(), log, i));
+            }
+            committed.put(commit, new Committed(node.term()));
         }
     }
 
@@ -201,17 +250,28 @@ public final class RaftInvariants {
         LogView y = b.log();
         // Unchanged logs need no new check; logs only change on a few events.
         String pair = a.id() + "/" + b.id();
-        List<Long> fingerprint =
-                List.of(x.lastIndex(), x.prefixHash(x.lastIndex()), y.lastIndex(), y.prefixHash(y.lastIndex()));
+        List<Long> fingerprint = List.of(
+                x.snapshotIndex(),
+                x.lastIndex(),
+                x.hashAfterSnapshot(x.lastIndex()),
+                y.snapshotIndex(),
+                y.lastIndex(),
+                y.hashAfterSnapshot(y.lastIndex()));
         if (fingerprint.equals(matched.get(pair))) {
             return;
         }
-        // The highest index where the terms agree; if the logs agree up to it, they agree wherever terms do.
+        // The highest index both logs hold where the terms agree; if the logs agree up to it, they agree
+        // wherever terms do. Below the later snapshot point there is nothing to compare: it is committed.
+        long low = Math.max(x.snapshotIndex(), y.snapshotIndex());
         long k = Math.min(x.lastIndex(), y.lastIndex());
-        while (k > 0 && x.termAt(k) != y.termAt(k)) {
+        if (k < low) {
+            matched.put(pair, fingerprint);
+            return;
+        }
+        while (k > low && x.termAt(k) != y.termAt(k)) {
             k--;
         }
-        if (k > 0 && x.prefixHash(k) != y.prefixHash(k)) {
+        if (k > 0 && x.termAt(k) == y.termAt(k) && prefix(a.id(), x, k) != prefix(b.id(), y, k)) {
             throw new InvariantViolation("log matching: nodes " + a.id() + " and " + b.id() + " share entry " + k
                     + " of term " + x.termAt(k) + " but differ before it");
         }
@@ -271,7 +331,7 @@ public final class RaftInvariants {
 
     /** The highest index any node has reported committed. */
     public long highestCommitted() {
-        return committed.isEmpty() ? 0 : committed.lastKey();
+        return committedHashes.size() - 1;
     }
 
     /** How many times {@link #check} ran. */

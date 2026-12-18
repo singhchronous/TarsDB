@@ -4,6 +4,7 @@ import io.tarsdb.check.InvariantViolation;
 import io.tarsdb.check.LinearizabilityChecker;
 import io.tarsdb.check.Operation;
 import io.tarsdb.check.RaftInvariants;
+import io.tarsdb.common.CorruptionException;
 import io.tarsdb.common.DecodeException;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
@@ -39,6 +40,8 @@ import java.util.function.Consumer;
  *       client operation finished, and a fresh write and read served (design 13.3).
  *   <li>After the last calm phase, every client reads every key, and the whole history must be linearizable
  *       (design 13.2).
+ *   <li>Nodes that have applied the same entries must hold the same data, whether they applied each entry or
+ *       installed a snapshot (ADR 0050).
  * </ul>
  */
 public final class ClusterSimulation {
@@ -71,7 +74,19 @@ public final class ClusterSimulation {
                     64 << 10,
                     new CompactionOptions(2, 6, 10, 4096, 2, 4096),
                     false),
-            100);
+            100,
+            64,
+            4096,
+            1024);
+
+    /** How likely each fsync fails while a {@code sync-fail} fault lasts. */
+    public static final double SYNC_FAILURE_PROBABILITY = 0.2;
+
+    /** How soon a node that stopped after an injected fsync failure is restarted. */
+    private static final long RESTART_AFTER_SYNC_FAILURE_NANOS = 200_000_000L;
+
+    /** A {@code crash-install} fault crashes the node before one of its next this many disk operations. */
+    private static final int INSTALL_CRASH_STEPS = 40;
 
     /** Search steps the linearizability checker may take per key before it reports "unknown". */
     public static final long CHECK_STEPS = 5_000_000L;
@@ -91,6 +106,7 @@ public final class ClusterSimulation {
      * @param failure what went wrong, if anything
      * @param lan whether the seed chose a data-centre network (0.05 to 0.5 ms) over the default 1 to 10 ms
      * @param smallBatches whether the seed chose tiny AppendEntries batches over the default 1 MiB
+     * @param shortLogs whether the seed keeps only 4 to 64 log entries, so snapshots are common (ADR 0050)
      * @param readMode how the clients' reads are served: ReadIndex or leases (ADR 0046)
      * @param keys keys the clients share
      * @param operations client operations with a definite outcome
@@ -102,6 +118,9 @@ public final class ClusterSimulation {
      * @param timeFaults pauses, clock skews and clock jumps
      * @param terms the highest term any node reached
      * @param leaders terms that had a leader
+     * @param diskFaults fsync-failure, install-crash and bit-flip faults applied
+     * @param lostNodes nodes that refused to start after a bit flip, and stayed down
+     * @param snapshots how often the snapshot paths ran, summed over every node (design 14.5)
      * @param slowestCalmNanos the longest any calm phase took to reach a stable leader
      * @param traceHash a hash of every event, to check the run is deterministic (design 13.4)
      */
@@ -111,6 +130,7 @@ public final class ClusterSimulation {
             Optional<String> failure,
             boolean lan,
             boolean smallBatches,
+            boolean shortLogs,
             ReadMode readMode,
             int nodes,
             int clients,
@@ -123,6 +143,9 @@ public final class ClusterSimulation {
             int crashes,
             int linkFaults,
             int timeFaults,
+            int diskFaults,
+            int lostNodes,
+            RaftNode.Counters snapshots,
             long terms,
             int leaders,
             long messages,
@@ -190,7 +213,9 @@ public final class ClusterSimulation {
                 .append(result.lan() ? "data-centre" : "default")
                 .append(" network, ")
                 .append(result.smallBatches() ? "one-entry" : "1 MiB")
-                .append(" batches\n");
+                .append(" batches, ")
+                .append(result.shortLogs() ? "short" : "long")
+                .append(" logs\n");
         if (!f.operations().isEmpty()) {
             out.append("operations that cannot be ordered:\n");
             f.operations().forEach(op -> out.append("  ").append(op).append('\n'));
@@ -222,6 +247,13 @@ public final class ClusterSimulation {
         final TreeMap<Integer, Double> skews = new TreeMap<>(); // fault number -> clock rate
         int pauses; // pause faults now active
         Optional<Double> leaderSkew = Optional.empty(); // from a clock-leader fault, while this node leads
+        final SplitMix64 faultRandom; // where flips land and when install crashes come
+        boolean lostForGood; // refused to start after a bit flip: it stays down (ADR 0050)
+        boolean flipped; // a bit of its log was flipped
+        boolean crashOnInstall; // a crash-install fault waits for this node's next install
+        long installCrashRestartNanos;
+        long syncFailuresAtStart; // the disk's count when this process started
+        RaftNode.Counters pastCounters = RaftNode.Counters.ZERO; // of earlier processes
         String lastState = ""; // for the trace: role, term and commit index when last seen
         Role lastRole = Role.FOLLOWER;
         long lastTerm = -1;
@@ -233,6 +265,7 @@ public final class ClusterSimulation {
             this.disk = new SimDisk(root.fork("disk " + id), SimDisk.Faults.none(), trace, "disk " + id + ": ");
             this.random = root.fork("node " + id);
             this.taskRandom = root.fork("tasks " + id);
+            this.faultRandom = root.fork("disk faults " + id);
         }
 
         void start() {
@@ -258,13 +291,48 @@ public final class ClusterSimulation {
                     disk,
                     gated,
                     new SimTaskRunner(process, taskRandom, MIN_TASK_NANOS, MAX_TASK_NANOS));
+            syncFailuresAtStart = disk.syncFailuresInjected();
             try {
                 RaftNode node = RaftNode.start(env, id, members, nodeOptions, bugs);
-                node.setObserver((n, entry) -> invariants.applied(n, entry.index(), entry.term(), entry.command()));
+                node.setObserver(new RaftNode.Observer() {
+                    @Override
+                    public void applied(int n, io.tarsdb.raft.Entry entry) {
+                        invariants.applied(n, entry.index(), entry.term(), entry.command());
+                    }
+
+                    @Override
+                    public void installing(int n) {
+                        if (crashOnInstall) {
+                            crashOnInstall = false;
+                            disk.crashBeforeOperation(1 + faultRandom.nextInt(INSTALL_CRASH_STEPS));
+                        }
+                    }
+                });
                 raft = Optional.of(node);
+            } catch (CorruptionException e) {
+                if (!flipped) {
+                    throw new CheckFailed("node failure: node " + id + " could not start from its disk: " + e);
+                }
+                // design 7.8: a damaged log stops the node; an operator would rebuild it (ADR 0050)
+                trace.record("node " + id + " refuses to start from its damaged log: " + e.getMessage());
+                lostForGood = true;
+                stop();
             } catch (IOException | RuntimeException e) {
-                throw new CheckFailed("node failure: node " + id + " could not start from its disk: " + e);
+                if (disk.syncFailuresInjected() == syncFailuresAtStart) {
+                    throw new CheckFailed("node failure: node " + id + " could not start from its disk: " + e);
+                }
+                // an injected fsync failure during startup: the node stops, and is started again later
+                trace.record("node " + id + " failed to start after an injected fsync failure");
+                stop();
+                restartLater(this, RESTART_AFTER_SYNC_FAILURE_NANOS);
             }
+        }
+
+        /** Ends a process that failed to start: what it began on disk is subject to a crash. */
+        private void stop() {
+            process.kill();
+            network.detach(id);
+            disk.crash();
         }
 
         void pause() {
@@ -296,6 +364,8 @@ public final class ClusterSimulation {
 
         void crash() {
             invariants.crashed(id);
+            raft.ifPresent(r -> pastCounters = pastCounters.plus(r.counters()));
+            crashOnInstall = false;
             pauses = 0;
             process.kill();
             network.detach(id);
@@ -312,6 +382,7 @@ public final class ClusterSimulation {
     private final SimNetwork network;
     private final boolean lan;
     private final boolean smallBatches;
+    private final boolean shortLogs;
     private final ReadMode readMode;
     private final RaftNode.Options nodeOptions;
     private final RaftInvariants invariants = new RaftInvariants();
@@ -335,6 +406,7 @@ public final class ClusterSimulation {
     private int crashes;
     private int linkFaults;
     private int timeFaults;
+    private int diskFaults;
     private long slowestCalmNanos;
 
     private ClusterSimulation(long seed, FaultPlan plan, PlantedBugs bugs) {
@@ -347,9 +419,19 @@ public final class ClusterSimulation {
         this.lan = root.fork("config").chance(0.5);
         this.smallBatches = root.fork("batches").chance(0.5);
         this.churnRandom = root.fork("churn");
-        this.nodeOptions = smallBatches
-                ? new RaftNode.Options(RAFT.withMaxBatchBytes(SMALL_BATCH_BYTES), NODE.engine(), NODE.maxSessions())
-                : NODE;
+        // design 12.2, stage 1: on half the seeds short logs, small segments and small chunks, so snapshots are
+        // common; on the rest the log is kept, as in production. Snapshots on every seed made B7 ten times
+        // rarer: a peer being sent a snapshot gets no heartbeats, which shortens the leases B7 abuses (ADR 0050).
+        SplitMix64 snapshots = root.fork("snapshots");
+        this.shortLogs = snapshots.chance(0.5);
+        long retention = 4 + snapshots.nextInt(61);
+        this.nodeOptions = new RaftNode.Options(
+                smallBatches ? RAFT.withMaxBatchBytes(SMALL_BATCH_BYTES) : RAFT,
+                NODE.engine(),
+                NODE.maxSessions(),
+                shortLogs ? retention : RaftNode.Options.defaults().logRetention(),
+                1024L << snapshots.nextInt(4),
+                512 << snapshots.nextInt(4));
         this.network = new SimNetwork(
                 kernel, root.fork("network"), lan ? SimNetwork.Settings.lan() : SimNetwork.Settings.defaults());
         network.setObserver(this::observe);
@@ -371,6 +453,18 @@ public final class ClusterSimulation {
         return run(seed, generatePlan(seed, bugs), bugs);
     }
 
+    /** How often the snapshot paths ran so far, summed over every node and process. */
+    private RaftNode.Counters snapshotCounters() {
+        RaftNode.Counters total = RaftNode.Counters.ZERO;
+        for (Node node : nodes.values()) {
+            total = total.plus(node.pastCounters);
+            if (node.raft.isPresent()) {
+                total = total.plus(node.raft.get().counters());
+            }
+        }
+        return total;
+    }
+
     /**
      * The plan a seed generates. Seeds whose clients read by lease get clocks that behave as leases assume;
      * B7 gives them wild clocks anyway (design 13.5, ADR 0046).
@@ -378,7 +472,9 @@ public final class ClusterSimulation {
     public static FaultPlan generatePlan(long seed, PlantedBugs bugs) {
         boolean wellBehaved = readMode(seed, bugs) == ReadMode.LEASE && !bugs.isOn(PlantedBug.B7);
         return FaultPlan.generate(
-                new SplitMix64(seed).fork("plan"), wellBehaved ? FaultPlan.Clocks.WELL_BEHAVED : FaultPlan.Clocks.WILD);
+                        new SplitMix64(seed).fork("plan"),
+                        wellBehaved ? FaultPlan.Clocks.WELL_BEHAVED : FaultPlan.Clocks.WILD)
+                .withDiskFaults(new SplitMix64(seed).fork("disk plan"));
     }
 
     /** design 12.2, stage 1: half the seeds read by ReadIndex, half by lease; B7 always uses leases. */
@@ -453,6 +549,7 @@ public final class ClusterSimulation {
                 failure,
                 lan,
                 smallBatches,
+                shortLogs,
                 readMode,
                 plan.nodes(),
                 workload.clients(),
@@ -465,6 +562,9 @@ public final class ClusterSimulation {
                 crashes,
                 linkFaults,
                 timeFaults,
+                diskFaults,
+                (int) nodes.values().stream().filter(n -> n.lostForGood).count(),
+                snapshotCounters(),
                 terms,
                 invariants.leaders().size(),
                 network.sent(),
@@ -504,13 +604,16 @@ public final class ClusterSimulation {
         leaderSkews.clear();
         for (Node node : nodes.values()) {
             node.calmTime();
+            node.disk.setFaults(SimDisk.Faults.none());
+            node.crashOnInstall = false;
+            node.disk.crashBeforeOperation(0);
         }
         network.healAll();
         activeLoss.clear();
         network.setLossProbability(0);
         network.setDuplicates(false);
         for (Node node : nodes.values()) {
-            if (node.raft.isEmpty()) {
+            if (node.raft.isEmpty() && !node.lostForGood) {
                 node.start();
             }
         }
@@ -529,6 +632,7 @@ public final class ClusterSimulation {
                 }
                 if (now - stableSince >= STABLE_NANOS && recovered(start, commitWhenStable)) {
                     slowestCalmNanos = Math.max(slowestCalmNanos, stableSince - start);
+                    checkConvergence(false);
                     return;
                 }
             } else {
@@ -550,7 +654,7 @@ public final class ClusterSimulation {
      */
     private boolean recovered(long calmStart, long commitWhenStable) {
         for (Node node : nodes.values()) {
-            if (node.raft.orElseThrow().appliedIndex() < commitWhenStable) {
+            if (!node.lostForGood && node.raft.orElseThrow().appliedIndex() < commitWhenStable) {
                 return false;
             }
         }
@@ -566,6 +670,7 @@ public final class ClusterSimulation {
         runUntilClientsIdle("finishing their last operations");
         workload.finalReads();
         runUntilClientsIdle("reading every key");
+        converge();
         switch (LinearizabilityChecker.check(workload.history(), CHECK_STEPS)) {
             case LinearizabilityChecker.Verdict.Linearizable _ -> {}
             case LinearizabilityChecker.Verdict.NotLinearizable bad -> {
@@ -591,6 +696,65 @@ public final class ClusterSimulation {
         }
     }
 
+    /**
+     * With the clients stopped, waits until every running node has applied everything committed, then checks
+     * that they all hold the same data (ADR 0050).
+     */
+    private void converge() {
+        long start = kernel.nanoTime();
+        while (true) {
+            long commit = 0;
+            long lowest = Long.MAX_VALUE;
+            for (Node node : nodes.values()) {
+                if (node.raft.isPresent()) {
+                    commit = Math.max(commit, node.raft.get().commitIndex());
+                    lowest = Math.min(lowest, node.raft.get().appliedIndex());
+                }
+            }
+            if (lowest == commit && checkConvergence(true)) {
+                return;
+            }
+            step();
+            if (kernel.nanoTime() - start > CALM_LIMIT_NANOS) {
+                throw new CheckFailed("liveness: the nodes did not all apply the last committed entry within "
+                        + FaultPlan.seconds(CALM_LIMIT_NANOS) + "; " + describe());
+            }
+        }
+    }
+
+    /**
+     * ADR 0050: two nodes that have applied the same entries hold the same keys and values, however they got
+     * there. A node whose state cannot be read yet (an install waiting) is skipped, or, if {@code all}, makes
+     * this return false.
+     */
+    private boolean checkConvergence(boolean all) {
+        TreeMap<Long, long[]> seen = new TreeMap<>(); // applied index -> {node, digest}
+        for (Node node : nodes.values()) {
+            if (node.raft.isEmpty()) {
+                continue;
+            }
+            RaftNode raft = node.raft.get();
+            Optional<Long> digest;
+            try {
+                digest = raft.stateDigest();
+            } catch (IOException e) {
+                throw new CheckFailed("node failure: node " + node.id + " could not read its state: " + e);
+            }
+            if (digest.isEmpty()) {
+                if (all) {
+                    return false;
+                }
+                continue;
+            }
+            long[] first = seen.putIfAbsent(raft.appliedIndex(), new long[] {node.id, digest.get()});
+            if (first != null && first[1] != digest.get()) {
+                throw new CheckFailed("convergence: nodes " + first[0] + " and " + node.id
+                        + " have both applied through index " + raft.appliedIndex() + " but hold different data");
+            }
+        }
+        return true;
+    }
+
     private void runUntilClientsIdle(String what) {
         long start = kernel.nanoTime();
         while (!workload.idle()) {
@@ -607,6 +771,9 @@ public final class ClusterSimulation {
         Optional<Integer> leader = Optional.empty();
         long term = -1;
         for (Node node : nodes.values()) {
+            if (node.lostForGood) {
+                continue;
+            }
             if (node.raft.isEmpty()) {
                 return Optional.empty();
             }
@@ -622,7 +789,9 @@ public final class ClusterSimulation {
             }
         }
         int id = leader.orElseThrow();
-        return nodes.get(id).raft.get().role() == Role.LEADER ? leader : Optional.empty();
+        // the leader they name may be down, or lost for good, and they not know it yet
+        Optional<RaftNode> named = nodes.get(id).raft;
+        return named.isPresent() && named.get().role() == Role.LEADER ? leader : Optional.empty();
     }
 
     private String describe() {
@@ -635,7 +804,7 @@ public final class ClusterSimulation {
                             .append(r.term())
                             .append(" leader ")
                             .append(r.leaderId().map(String::valueOf).orElse("-")),
-                    () -> out.append("down"));
+                    () -> out.append(node.lostForGood ? "lost for good" : "down"));
             out.append("; ");
         }
         return out.toString();
@@ -714,13 +883,79 @@ public final class ClusterSimulation {
                 if (node.raft.isPresent()) {
                     crashes++;
                     node.crash();
-                    pending.add(kernel.schedule(c.restartAfterNanos(), "restart " + c.node(), () -> {
-                        if (node.raft.isEmpty()) {
-                            node.start();
-                        }
-                    }));
+                    restartLater(node, c.restartAfterNanos());
                 }
             }
+            case Fault.SyncFail f -> {
+                diskFaults++;
+                Node node = nodes.get(f.node());
+                node.disk.setFaults(new SimDisk.Faults(0, SYNC_FAILURE_PROBABILITY));
+                later(endsIn, () -> {
+                    node.disk.setFaults(SimDisk.Faults.none());
+                    // What a failed fsync dropped is gone after a crash: a node that trusted it shows it now.
+                    if (node.raft.isPresent()) {
+                        crashes++;
+                        node.crash();
+                        node.start();
+                    }
+                });
+            }
+            case Fault.CrashInstall c -> {
+                diskFaults++;
+                Node node = nodes.get(c.node());
+                node.crashOnInstall = true;
+                node.installCrashRestartNanos = c.restartAfterNanos();
+            }
+            case Fault.Flip f -> {
+                Node node = nodes.get(f.node());
+                if (!node.lostForGood) {
+                    diskFaults++;
+                    if (node.raft.isPresent()) {
+                        crashes++;
+                        node.crash();
+                    }
+                    flipLogBit(node);
+                    restartLater(node, f.restartAfterNanos());
+                }
+            }
+        }
+    }
+
+    /** Starts a down node after a delay, unless it is running again by then or lost for good. */
+    private void restartLater(Node node, long delay) {
+        pending.add(kernel.schedule(delay, "restart " + node.id, () -> {
+            if (node.raft.isEmpty() && !node.lostForGood) {
+                node.start();
+            }
+        }));
+    }
+
+    /**
+     * Flips one bit in a Raft log segment other than the newest, so valid records follow the damage and it
+     * cannot be taken for a torn write (design 7.8). The node is down, so its disk is fully durable.
+     */
+    private void flipLogBit(Node node) {
+        try {
+            List<String> segments = new ArrayList<>();
+            for (String name : node.disk.list(RaftNode.LOG_DIRECTORY)) {
+                if (name.endsWith(RaftNode.LOG_SUFFIX)) {
+                    segments.add(RaftNode.LOG_DIRECTORY + "/" + name);
+                }
+            }
+            segments.sort(null);
+            if (segments.size() < 2) {
+                trace.record("flip on node " + node.id + ": no older segment to damage");
+                return;
+            }
+            String path = segments.get(node.faultRandom.nextInt(segments.size() - 1));
+            long size = node.disk.size(path);
+            if (size == 0) {
+                return;
+            }
+            node.disk.flipBit(path, node.faultRandom.nextLong(size), node.faultRandom.nextInt(8));
+            node.flipped = true;
+        } catch (IOException e) {
+            throw new CheckFailed("simulator: could not flip a bit on node " + node.id + ": " + e);
         }
     }
 
@@ -749,6 +984,9 @@ public final class ClusterSimulation {
             case Fault.ClockSkewLeader k -> k.durationNanos();
             case Fault.ClockJump _ -> 0;
             case Fault.Crash _ -> Long.MAX_VALUE; // the restart is scheduled separately
+            case Fault.SyncFail f -> f.durationNanos();
+            case Fault.CrashInstall _ -> Long.MAX_VALUE; // waits for an install, until calm
+            case Fault.Flip _ -> Long.MAX_VALUE;
         };
     }
 
@@ -800,8 +1038,20 @@ public final class ClusterSimulation {
 
     /** Runs one event, then checks every invariant. */
     private void step() {
-        if (!kernel.step()) {
-            throw new CheckFailed("simulator: the simulation ran out of events");
+        try {
+            if (!kernel.step()) {
+                throw new CheckFailed("simulator: the simulation ran out of events");
+            }
+        } catch (SimulatedCrash crash) {
+            // a crash-install fault fired part-way through an install (design 10.5)
+            Node node = nodes.values().stream()
+                    .filter(n -> n.disk.crashTriggered())
+                    .findFirst()
+                    .orElseThrow(() -> crash);
+            trace.record("node " + node.id + " " + crash.getMessage());
+            crashes++;
+            node.crash();
+            restartLater(node, node.installCrashRestartNanos);
         }
         if (trace.count() > MAX_EVENTS) {
             // A message storm: under some planted bugs (B3), a leader and a follower reject each other
@@ -826,8 +1076,16 @@ public final class ClusterSimulation {
                 node.lastTerm = raft.term();
             }
             if (raft.failure().isPresent()) {
-                throw new CheckFailed("node failure: node " + node.id + " stopped: "
-                        + raft.failure().get());
+                if (node.disk.syncFailuresInjected() == node.syncFailuresAtStart) {
+                    throw new CheckFailed("node failure: node " + node.id + " stopped: "
+                            + raft.failure().get());
+                }
+                // design 7.7: it stopped after an injected fsync failure, as it must; restart it like a crash
+                trace.record("node " + node.id + " stopped after an injected fsync failure");
+                crashes++;
+                node.crash();
+                restartLater(node, RESTART_AFTER_SYNC_FAILURE_NANOS);
+                continue;
             }
             views.add(new RaftInvariants.NodeView(
                     node.id,
@@ -837,6 +1095,11 @@ public final class ClusterSimulation {
                     raft.commitIndex(),
                     raft.appliedIndex(),
                     new RaftInvariants.LogView() {
+                        @Override
+                        public long snapshotIndex() {
+                            return raft.snapshotIndex();
+                        }
+
                         @Override
                         public long lastIndex() {
                             return raft.lastIndex();
@@ -848,8 +1111,8 @@ public final class ClusterSimulation {
                         }
 
                         @Override
-                        public long prefixHash(long index) {
-                            return raft.prefixHash(index);
+                        public long hashAfterSnapshot(long index) {
+                            return raft.hashAfterSnapshot(index);
                         }
                     }));
         }

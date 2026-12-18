@@ -1,5 +1,6 @@
 package io.tarsdb.node;
 
+import io.tarsdb.common.ByteReader;
 import io.tarsdb.common.Bytes;
 import io.tarsdb.common.DecodeException;
 import io.tarsdb.common.PlantedBug;
@@ -10,6 +11,8 @@ import io.tarsdb.common.protocol.ReadMode;
 import io.tarsdb.common.protocol.Result;
 import io.tarsdb.env.Env;
 import io.tarsdb.env.Network;
+import io.tarsdb.env.Storage;
+import io.tarsdb.env.TaskRunner.Outcome;
 import io.tarsdb.env.Timers;
 import io.tarsdb.log.DurableLog;
 import io.tarsdb.log.LogOptions;
@@ -29,6 +32,7 @@ import io.tarsdb.storage.LsmEngine;
 import io.tarsdb.storage.WriteStall;
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -43,6 +47,11 @@ import java.util.TreeMap;
  * messages leave at once; {@code sendAfterSync} messages wait until everything appended so far is durable
  * (ADR 0037); committed entries are applied and the waiting client is answered; ready reads are served.
  *
+ * <p><b>Snapshots</b> (design 10). The node truncates its own log once the engine holds old entries (design
+ * 10.2), deleting whole segments behind a durable SNAPSHOT_MARK (ADR 0049). As leader, it takes checkpoints
+ * and streams them to followers whose next entries it has deleted ({@link SnapshotSender}); as follower, it
+ * receives them ({@link SnapshotReceiver}) and installs them atomically ({@link SnapshotInstall}).
+ *
  * <p>If the log or the engine fails, the node stops (design 7.7).
  */
 public final class RaftNode implements DurableLog.Listener {
@@ -53,33 +62,105 @@ public final class RaftNode implements DurableLog.Listener {
     /** Suffix of the Raft log's segment files. */
     public static final String LOG_SUFFIX = ".log";
 
+    /** design 11.3: checkpoints for snapshot transfer. */
+    public static final String CHECKPOINT_DIRECTORY = "checkpoints";
+
     /**
      * How a node is set up.
      *
      * @param engine the storage engine's options; its own log must be off (design 6.4)
      * @param maxSessions the most client sessions kept (design 9.2)
+     * @param logRetention the newest entries always kept in the log, so briefly lagging followers can catch up
+     *     from it (design 10.2: {@code raft.logRetention})
+     * @param logSegmentBytes size at which the Raft log starts a new segment (design 11.6: {@code
+     *     raft.segmentBytes})
+     * @param snapshotChunkBytes most bytes of snapshot data per InstallSnapshot (design 10.4)
      */
-    public record Options(RaftOptions raft, LsmEngine.Options engine, int maxSessions) {
+    public record Options(
+            RaftOptions raft,
+            LsmEngine.Options engine,
+            int maxSessions,
+            long logRetention,
+            long logSegmentBytes,
+            int snapshotChunkBytes) {
 
         public Options {
             if (engine.writeAheadLog()) {
                 throw new IllegalArgumentException("under Raft the engine's own log is off (design 6.4)");
             }
+            if (logRetention < 0 || snapshotChunkBytes < 1) {
+                throw new IllegalArgumentException("impossible snapshot options");
+            }
         }
 
-        /** The design's defaults. */
+        /** The design's defaults (design 10.2, 10.4, 11.6). */
         public static Options defaults() {
             return new Options(
                     RaftOptions.defaults(),
                     LsmEngine.Options.defaults().withoutWriteAheadLog(),
-                    StateMachine.MAX_SESSIONS);
+                    StateMachine.MAX_SESSIONS,
+                    100_000,
+                    64L << 20,
+                    1 << 20);
+        }
+
+        /** The same options with another Raft timing. */
+        public Options withRaft(RaftOptions other) {
+            return new Options(other, engine, maxSessions, logRetention, logSegmentBytes, snapshotChunkBytes);
+        }
+
+        /** The same options with another log retention. */
+        public Options withLogRetention(long entries) {
+            return new Options(raft, engine, maxSessions, entries, logSegmentBytes, snapshotChunkBytes);
         }
     }
 
-    /** Sees each entry as the node applies it: for the simulator's state machine safety check (design 13.1). */
+    /** Sees what the node does, for the simulator's checks (design 13.1). */
     @FunctionalInterface
     public interface Observer {
+
+        /** {@code node} applies {@code entry}: for the state machine safety check. */
         void applied(int node, Entry entry);
+
+        /** {@code node} is about to install a snapshot: the simulator may crash it part-way (design 10.5). */
+        default void installing(int node) {}
+    }
+
+    /**
+     * How often rare paths ran, for the simulator's coverage counters (design 14.5).
+     *
+     * @param logTruncations times the log forgot old entries (design 10.2)
+     * @param segmentDrops times old log segments were deleted
+     * @param checkpoints checkpoints taken (design 10.3)
+     * @param snapshotsSent snapshot transfers a follower confirmed
+     * @param chunksResent chunks sent again after a heartbeat interval with no answer
+     * @param transfersRestarted transfers a follower answered with 0 bytes stored after having stored some
+     * @param installs snapshots installed (design 10.5)
+     * @param installRecoveries interrupted installs finished at startup
+     */
+    public record Counters(
+            long logTruncations,
+            long segmentDrops,
+            long checkpoints,
+            long snapshotsSent,
+            long chunksResent,
+            long transfersRestarted,
+            long installs,
+            long installRecoveries) {
+
+        public static final Counters ZERO = new Counters(0, 0, 0, 0, 0, 0, 0, 0);
+
+        public Counters plus(Counters o) {
+            return new Counters(
+                    logTruncations + o.logTruncations,
+                    segmentDrops + o.segmentDrops,
+                    checkpoints + o.checkpoints,
+                    snapshotsSent + o.snapshotsSent,
+                    chunksResent + o.chunksResent,
+                    transfersRestarted + o.transfersRestarted,
+                    installs + o.installs,
+                    installRecoveries + o.installRecoveries);
+        }
     }
 
     private record Waiting(long ticket, Outbound message) {}
@@ -89,13 +170,18 @@ public final class RaftNode implements DurableLog.Listener {
 
     private record PendingRead(Network.Endpoint client, long requestId, Bytes key) {}
 
+    /** A received, verified snapshot waiting for the engine to finish its background work (design 10.5). */
+    private record PendingInstall(int leader, long index, long term, long bytes) {}
+
     private final Env env;
+    private final Options options;
+    private final int id;
     private final int maxCatchUpTicks; // more ticks than an election timeout change nothing more
     private final PlantedBugs bugs;
     private final RaftCore core;
     private final DurableLog log;
-    private final LsmEngine engine;
-    private final StateMachine stateMachine;
+    private LsmEngine engine; // replaced when a snapshot is installed
+    private StateMachine stateMachine;
     private final ArrayDeque<Waiting> waiting = new ArrayDeque<>(); // in ticket order
     private final TreeMap<Long, HardState> unsyncedHardStates = new TreeMap<>(); // by ticket
     private final TreeMap<Long, Long> unsyncedEntries = new TreeMap<>(); // ticket -> log length then on disk
@@ -108,17 +194,48 @@ public final class RaftNode implements DurableLog.Listener {
     private Optional<Exception> failure = Optional.empty();
     private Optional<Observer> observer = Optional.empty();
 
+    // Log truncation (design 10.2, ADR 0049).
+    private final TreeMap<Long, Long> segmentLimits = new TreeMap<>(); // segment -> highest entry before it
+    private final TreeMap<Long, Long> unsyncedMarks = new TreeMap<>(); // ticket -> snapshot index
+    private long highestEntryAppended; // in any segment still on disk
+    private long installCleanupTicket; // once this record is durable, an install's leftovers go; 0 if none
+
+    // Snapshots as leader (design 10.3, 10.4).
+    private final TreeMap<Integer, SnapshotSender> senders = new TreeMap<>();
+    private final List<Integer> waitingForCheckpoint = new ArrayList<>();
+    private Optional<SnapshotSender.Checkpoint> checkpoint = Optional.empty(); // the newest ready one
+    private long checkpointFlushTarget = -1; // waiting for the engine to flush up to here; -1 if not
+    private boolean checkpointInProgress;
+    private long checkpointNumber;
+
+    // Snapshots as follower (design 10.4, 10.5).
+    private final SnapshotReceiver receiver;
+    private Optional<PendingInstall> pendingInstall = Optional.empty();
+    private final List<Entry> heldBack = new ArrayList<>(); // committed while an install waits
+
+    // Coverage counters (design 14.5).
+    private long logTruncations;
+    private long segmentDrops;
+    private long checkpoints;
+    private long snapshotsSent;
+    private long chunksResent;
+    private long transfersRestarted;
+    private long installs;
+    private long installRecoveries;
+
     private RaftNode(
             Env env,
+            Options options,
             RaftCore core,
             DurableLog log,
             LsmEngine engine,
             StateMachine stateMachine,
             HardState durableHardState,
-            int maxCatchUpTicks,
             PlantedBugs bugs) {
         this.env = env;
-        this.maxCatchUpTicks = maxCatchUpTicks;
+        this.options = options;
+        this.id = core.id();
+        this.maxCatchUpTicks = options.raft().electionTicksMax() + 1;
         this.bugs = bugs;
         this.lastTickNanos = env.clock().nanoTime();
         this.core = core;
@@ -126,51 +243,89 @@ public final class RaftNode implements DurableLog.Listener {
         this.engine = engine;
         this.stateMachine = stateMachine;
         this.durableHardState = durableHardState;
+        this.receiver = new SnapshotReceiver(env.storage());
     }
 
     /**
-     * Starts the node (design 11.4): opens the engine, then the Raft log, rebuilds the core from both, and
-     * starts the timer and network. Committed entries after the engine's flushed state are re-applied as
-     * soon as the commit index is known.
+     * Starts the node (design 11.4): finishes any interrupted snapshot install, opens the engine, then the
+     * Raft log, rebuilds the core from both, and starts the timer and network. Committed entries after the
+     * engine's flushed state are re-applied as soon as the commit index is known.
      *
      * @param members every member's id, this node included (ADR 0015)
      */
     public static RaftNode start(Env env, int id, List<Integer> members, Options options, PlantedBugs bugs)
             throws IOException {
-        LsmEngine engine = LsmEngine.open(env.storage(), env.background(), options.engine(), bugs);
+        Storage storage = env.storage();
+        // design 11.4, step 2: complete an interrupted install before anything opens the engine
+        Optional<SnapshotInstall.Intent> intent =
+                SnapshotInstall.recover(storage, options.engine().directory());
+        SnapshotInstall.deleteTree(storage, CHECKPOINT_DIRECTORY); // checkpoints serve only a running leader
+        storage.createDirectory(CHECKPOINT_DIRECTORY);
+        storage.syncDirectory("");
+
+        LsmEngine engine = LsmEngine.open(storage, env.background(), options.engine(), bugs);
         StateMachine stateMachine = StateMachine.open(engine, options.maxSessions(), bugs);
         RaftRecords.Replay replay = new RaftRecords.Replay();
+        LogOptions logOptions = new LogOptions(LOG_DIRECTORY, LOG_SUFFIX, options.logSegmentBytes(), 4 << 20);
         DurableLog log = DurableLog.open(
-                env.storage(), env.background(), LogOptions.defaults(LOG_DIRECTORY, LOG_SUFFIX), bugs, replay::accept);
+                storage, env.background(), logOptions, bugs, oldestSegment(storage, logOptions), replay::accept);
         RaftRecords.Recovered recovered = replay.result();
+        long highestEntry = recovered.lastIndex();
+        if (intent.isPresent()) {
+            // design 10.5, step 4: the engine is the snapshot's; the log must start after it too
+            recovered =
+                    recovered.afterInstall(intent.get().index(), intent.get().term());
+        }
         RaftCore core =
                 new RaftCore(id, members, options.raft(), recovered, stateMachine.appliedIndex(), env.random(), bugs);
-        RaftNode node = new RaftNode(
-                env,
-                core,
-                log,
-                engine,
-                stateMachine,
-                recovered.hardState(),
-                options.raft().electionTicksMax() + 1,
-                bugs);
+        RaftNode node = new RaftNode(env, options, core, log, engine, stateMachine, recovered.hardState(), bugs);
+        node.highestEntryAppended = highestEntry;
         log.setListener(node);
-        engine.setListener(new LsmEngine.Listener() {
-            @Override
-            public void onDurable(long sequence) {}
-
-            @Override
-            public void onFailure(Exception error) {
-                node.fail(error);
-            }
-        });
+        node.listenToEngine();
+        if (intent.isPresent()) {
+            long ticket = log.append(
+                    RaftRecords.snapshotMark(intent.get().index(), intent.get().term()));
+            node.unsyncedMarks.put(ticket, intent.get().index());
+            node.installCleanupTicket = ticket;
+            node.installRecoveries++;
+        }
         env.network().setReceiver(node::onMessage);
         node.scheduleTick();
         node.carryOut(core.takeReady()); // entries committed before the crash and not flushed
         return node;
     }
 
-    /** Who to tell about each applied entry. */
+    /**
+     * ADR 0049: segments are deleted oldest first, and only behind a durable SNAPSHOT_MARK, so the log starts at
+     * its oldest segment on disk. A log that starts late with no mark is still refused, by the replay.
+     */
+    private static long oldestSegment(Storage storage, LogOptions options) throws IOException {
+        long oldest = Long.MAX_VALUE;
+        if (storage.exists(options.directory())) {
+            for (String name : storage.list(options.directory())) {
+                oldest = Math.min(oldest, options.parseSegmentId(name).orElse(Long.MAX_VALUE));
+            }
+        }
+        return oldest == Long.MAX_VALUE ? 1 : oldest;
+    }
+
+    private void listenToEngine() {
+        engine.setListener(new LsmEngine.Listener() {
+            @Override
+            public void onDurable(long sequence) {
+                // A checkpoint or an install may be waiting for this flush. Not now, inside the engine's own
+                // call: an install would close the engine under it (docs/bugs/0004). Next, as an event.
+                env.timers().schedule(1, RaftNode.this::afterEvent);
+            }
+
+            @Override
+            public void onFailure(Exception error) {
+                fail(error);
+            }
+        });
+    }
+
+    /** Who to tell about each applied entry and each install. */
     public void setObserver(Observer observer) {
         this.observer = Optional.of(observer);
     }
@@ -191,7 +346,9 @@ public final class RaftNode implements DurableLog.Listener {
             lastTickNanos += missed * RaftOptions.TICK_NANOS;
             for (long i = 0; i < ticks && failure.isEmpty(); i++) {
                 step(new Input.Tick(at));
+                tickSenders();
             }
+            truncateLog();
             scheduleTick();
         });
     }
@@ -202,7 +359,13 @@ public final class RaftNode implements DurableLog.Listener {
         }
         try {
             switch (from) {
-                case Network.Endpoint.Node peer -> step(new Input.Receive(peer.id(), MessageCodec.decode(bytes)));
+                case Network.Endpoint.Node peer -> {
+                    Message message = MessageCodec.decode(bytes);
+                    if (message instanceof Message.InstallSnapshotReply reply) {
+                        snapshotReply(peer.id(), reply);
+                    }
+                    step(new Input.Receive(peer.id(), message));
+                }
                 case Network.Endpoint.Client client -> onClientRequest(client, ClientCodec.decodeRequest(bytes));
             }
         } catch (DecodeException e) {
@@ -308,26 +471,14 @@ public final class RaftNode implements DurableLog.Listener {
         core.step(input);
         carryOut(core.takeReady());
         releaseClientsIfNotLeader();
+        afterEvent();
     }
 
     private void carryOut(Ready ready) {
         if (failure.isPresent()) {
             return;
         }
-        for (LogRecord record : ready.toPersist()) {
-            long ticket = log.append(record);
-            if (record.type() == RaftRecords.HARD_STATE) {
-                // The core writes its whole current hard state each time, so the last one is the latest.
-                unsyncedHardStates.put(ticket, core.hardState());
-            } else if (record.type() == RaftRecords.ENTRY) {
-                // An entry at index i replaces everything from i on, on disk as at replay (ADR 0009). So once
-                // this record is durable the disk's log ends at i, and earlier records still unsynced can no
-                // longer vouch for anything past i - 1.
-                long index = RaftRecords.entryIndex(record);
-                unsyncedEntries.replaceAll((t, end) -> Math.min(end, index - 1));
-                unsyncedEntries.put(ticket, index);
-            }
-        }
+        persist(ready.toPersist());
         for (Outbound out : ready.sendNow()) {
             send(out);
         }
@@ -340,17 +491,10 @@ public final class RaftNode implements DurableLog.Listener {
             }
         }
         try {
-            for (Entry entry : ready.committed()) {
-                Result result = stateMachine.apply(entry);
-                observer.ifPresent(o -> o.applied(core.id(), entry));
-                PendingWrite write = pendingWrites.remove(entry.index());
-                if (write != null) {
-                    // A different term means another leader's entry replaced this client's: not applied here.
-                    reply(
-                            write.client(),
-                            write.requestId(),
-                            write.term() == entry.term() ? result : new Result.NotLeader(core.leaderId()));
-                }
+            if (pendingInstall.isPresent()) {
+                heldBack.addAll(ready.committed()); // the engine is about to be replaced: apply after
+            } else {
+                apply(ready.committed());
             }
             for (ReadGrant grant : ready.readsReady()) {
                 PendingRead read = pendingReads.remove(grant.readId());
@@ -359,8 +503,72 @@ public final class RaftNode implements DurableLog.Listener {
                     answerRead(read.client(), read.requestId(), read.key());
                 }
             }
+            for (int peer : ready.snapshotsNeeded()) {
+                snapshotNeeded(peer);
+            }
+            for (Ready.SnapshotChunk chunk : ready.snapshotChunks()) {
+                snapshotChunk(chunk.from(), chunk.message());
+            }
         } catch (IOException | RuntimeException e) {
             fail(e);
+        }
+    }
+
+    private void persist(List<LogRecord> records) {
+        boolean marks = records.stream().anyMatch(r -> r.type() == RaftRecords.SNAPSHOT_MARK);
+        if (marks) {
+            // ADR 0049: the mark, and the hard state beside it, start a new segment; every older segment then
+            // holds entries no newer than highestEntryAppended, and can go once a durable mark covers that.
+            long segment = log.startNewSegment();
+            segmentLimits.put(segment, highestEntryAppended);
+        }
+        long markIndex = -1;
+        long lastTicket = 0;
+        for (LogRecord record : records) {
+            long ticket = log.append(record);
+            lastTicket = ticket;
+            switch (record.type()) {
+                case RaftRecords.HARD_STATE ->
+                    // The core writes its whole current hard state each time, so the last one is the latest.
+                    unsyncedHardStates.put(ticket, core.hardState());
+                case RaftRecords.ENTRY -> {
+                    // An entry at index i replaces everything from i on, on disk as at replay (ADR 0009). So
+                    // once this record is durable the disk's log ends at i, and earlier records still unsynced
+                    // can no longer vouch for anything past i - 1.
+                    long index = RaftRecords.entryIndex(record);
+                    unsyncedEntries.replaceAll((t, end) -> Math.min(end, index - 1));
+                    unsyncedEntries.put(ticket, index);
+                    highestEntryAppended = Math.max(highestEntryAppended, index);
+                }
+                case RaftRecords.SNAPSHOT_MARK -> {
+                    markIndex = new ByteReader(record.payload().toByteArray()).readFixed64();
+                    // An install of another history drops every entry after the mark, on disk as in memory.
+                    long end = core.lastIndex();
+                    unsyncedEntries.replaceAll((t, last) -> Math.min(last, end));
+                }
+                default -> throw new IllegalStateException("unknown record type " + record.type());
+            }
+        }
+        if (markIndex >= 0) {
+            // Older segments go only once the whole batch is durable, not just the mark: the hard state written
+            // with it is then the only copy of the term and vote, and group commit may flush the two apart
+            // (ADR 0049, docs/bugs/0006).
+            unsyncedMarks.put(lastTicket, markIndex);
+        }
+    }
+
+    private void apply(List<Entry> entries) throws IOException {
+        for (Entry entry : entries) {
+            Result result = stateMachine.apply(entry);
+            observer.ifPresent(o -> o.applied(id, entry));
+            PendingWrite write = pendingWrites.remove(entry.index());
+            if (write != null) {
+                // A different term means another leader's entry replaced this client's: not applied here.
+                reply(
+                        write.client(),
+                        write.requestId(),
+                        write.term() == entry.term() ? result : new Result.NotLeader(core.leaderId()));
+            }
         }
     }
 
@@ -374,7 +582,11 @@ public final class RaftNode implements DurableLog.Listener {
     }
 
     private void send(Outbound out) {
-        env.network().send(new Network.Endpoint.Node(out.to()), MessageCodec.encode(out.message()));
+        send(out.to(), out.message());
+    }
+
+    private void send(int to, Message message) {
+        env.network().send(new Network.Endpoint.Node(to), MessageCodec.encode(message));
     }
 
     @Override
@@ -385,6 +597,20 @@ public final class RaftNode implements DurableLog.Listener {
             unsyncedHardStates.headMap(ticket, true).clear();
         }
         Map.Entry<Long, Long> entries = unsyncedEntries.floorEntry(ticket);
+        Map.Entry<Long, Long> mark = unsyncedMarks.floorEntry(ticket);
+        if (mark != null) {
+            unsyncedMarks.headMap(ticket, true).clear();
+            dropSegmentsUpTo(mark.getValue());
+        }
+        if (installCleanupTicket > 0 && ticket >= installCleanupTicket) {
+            installCleanupTicket = 0;
+            try {
+                SnapshotInstall.finish(env.storage()); // design 10.5, step 4
+            } catch (IOException e) {
+                fail(e);
+                return;
+            }
+        }
         if (entries != null) {
             unsyncedEntries.headMap(ticket, true).clear();
             step(new Input.LogSynced(entries.getValue()));
@@ -395,6 +621,7 @@ public final class RaftNode implements DurableLog.Listener {
                 send(out);
             }
         }
+        afterEvent();
     }
 
     /**
@@ -426,12 +653,309 @@ public final class RaftNode implements DurableLog.Listener {
         waiting.clear();
         pendingWrites.clear();
         pendingReads.clear();
+        senders.clear();
+    }
+
+    /** Work that waits on the state of things rather than on one input: run after every event. */
+    private void afterEvent() {
+        if (failure.isPresent()) {
+            return;
+        }
+        try {
+            dropStaleSenders();
+            maybeTakeCheckpoint();
+            maybeInstall();
+        } catch (IOException | RuntimeException e) {
+            fail(e);
+        }
+    }
+
+    // ---- Log truncation (design 10.2) ----
+
+    /**
+     * design 10.2: forget entries that are flushed into the engine, committed, and older than the retention
+     * window. Done in steps of a quarter of the window, so a mark is not written for every new entry.
+     */
+    private void truncateLog() {
+        if (failure.isPresent() || pendingInstall.isPresent()) {
+            return;
+        }
+        long target = Math.min(
+                Math.min(engine.flushedSequence(), core.commitIndex()), core.lastIndex() - options.logRetention());
+        if (target - core.snapshotIndex() >= Math.max(1, options.logRetention() / 4)) {
+            step(new Input.Compact(target));
+            logTruncations++;
+        }
+    }
+
+    /** A mark at {@code snapshotIndex} is durable: delete every segment that holds nothing after it (ADR 0049). */
+    private void dropSegmentsUpTo(long snapshotIndex) {
+        long dropBefore = 0;
+        for (Map.Entry<Long, Long> limit : segmentLimits.entrySet()) {
+            if (limit.getValue() <= snapshotIndex) {
+                dropBefore = limit.getKey();
+            }
+        }
+        if (dropBefore > 0) {
+            log.dropSegmentsBefore(dropBefore);
+            segmentLimits.headMap(dropBefore, true).clear();
+            segmentDrops++;
+        }
+    }
+
+    // ---- Snapshots as leader (design 10.3, 10.4) ----
+
+    /** The core says {@code peer} needs a snapshot: send the newest checkpoint, or take one first. */
+    private void snapshotNeeded(int peer) throws IOException {
+        if (senders.containsKey(peer)) {
+            return;
+        }
+        // A checkpoint can be reused while the log still holds every entry after it (design 10.4, step 1).
+        if (checkpoint.isPresent() && checkpoint.get().description().index() >= core.snapshotIndex()) {
+            startSender(peer, checkpoint.get());
+            return;
+        }
+        if (!waitingForCheckpoint.contains(peer)) {
+            waitingForCheckpoint.add(peer);
+        }
+        if (!checkpointInProgress && checkpointFlushTarget < 0) {
+            // design 10.3, step 1: flush the memtable, so the checkpoint holds everything applied
+            checkpointFlushTarget = engine.lastSequence();
+            engine.flush();
+        }
+    }
+
+    /** design 10.3, steps 2 to 4, once the flush asked for has finished; the index is ADR 0051's. */
+    private void maybeTakeCheckpoint() {
+        if (checkpointFlushTarget < 0 || pendingInstall.isPresent()) {
+            return;
+        }
+        if (engine.flushedSequence() < checkpointFlushTarget) {
+            return;
+        }
+        checkpointFlushTarget = -1;
+        checkpointInProgress = true;
+        long index = engine.flushedSequence();
+        long term = core.termAt(index); // the log still holds it: truncation never passes the flushed index
+        String directory = CHECKPOINT_DIRECTORY + "/" + (++checkpointNumber);
+        Storage storage = env.storage();
+        engine.checkpoint(directory, linked -> {
+            switch (linked) {
+                case Outcome.Failure<LsmEngine.Checkpoint> f -> fail(f.error());
+                case Outcome.Success<LsmEngine.Checkpoint> s ->
+                    env.background()
+                            .submit(
+                                    "describe " + directory,
+                                    () -> {
+                                        CheckpointDescription description = CheckpointDescription.describe(
+                                                storage,
+                                                directory,
+                                                index,
+                                                term,
+                                                s.value().files());
+                                        description.write(storage, directory);
+                                        return description;
+                                    },
+                                    described -> {
+                                        switch (described) {
+                                            case Outcome.Failure<CheckpointDescription> f -> fail(f.error());
+                                            case Outcome.Success<CheckpointDescription> d ->
+                                                checkpointReady(directory, d.value());
+                                        }
+                                    });
+            }
+        });
+    }
+
+    private void checkpointReady(String directory, CheckpointDescription description) {
+        if (failure.isPresent()) {
+            return;
+        }
+        checkpointInProgress = false;
+        Optional<SnapshotSender.Checkpoint> previous = checkpoint;
+        checkpoint = Optional.of(new SnapshotSender.Checkpoint(directory, description, description.encode()));
+        checkpoints++;
+        try {
+            previous.ifPresent(this::deleteIfUnused);
+            List<Integer> peers = List.copyOf(waitingForCheckpoint);
+            waitingForCheckpoint.clear();
+            for (int peer : peers) {
+                if (core.role() == Role.LEADER && core.sendingSnapshotTo(peer)) {
+                    snapshotNeeded(peer); // takes another if the log moved past this one meanwhile
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            fail(e);
+        }
+        afterEvent();
+    }
+
+    private void startSender(int peer, SnapshotSender.Checkpoint from) throws IOException {
+        SnapshotSender sender = new SnapshotSender(peer, core.term(), from);
+        senders.put(peer, sender);
+        send(peer, sender.nextChunk(env.storage(), id, options.snapshotChunkBytes()));
+    }
+
+    /** A follower's answer: send the next chunk from where it stopped, or end the transfer. */
+    private void snapshotReply(int from, Message.InstallSnapshotReply reply) {
+        SnapshotSender sender = senders.get(from);
+        if (sender == null || reply.term() != sender.term || reply.lastIncludedIndex() != sender.index()) {
+            return;
+        }
+        if (reply.done()) {
+            senders.remove(from);
+            snapshotsSent++;
+            deleteIfUnused(sender.checkpoint);
+            return;
+        }
+        long before = sender.acked();
+        if (!sender.acknowledged(reply.bytesStored())) {
+            return;
+        }
+        if (reply.bytesStored() == 0 && before > 0) {
+            transfersRestarted++;
+        }
+        try {
+            send(from, sender.nextChunk(env.storage(), id, options.snapshotChunkBytes()));
+        } catch (IOException e) {
+            fail(e);
+        }
+    }
+
+    /** Each tick: a chunk with no answer for a heartbeat interval is sent again. */
+    private void tickSenders() {
+        if (failure.isPresent()) {
+            return;
+        }
+        try {
+            for (SnapshotSender sender : List.copyOf(senders.values())) {
+                if (sender.tickIsOverdue(options.raft().heartbeatTicks())) {
+                    send(sender.peer, sender.nextChunk(env.storage(), id, options.snapshotChunkBytes()));
+                    chunksResent++;
+                }
+            }
+        } catch (IOException e) {
+            fail(e);
+        }
+    }
+
+    /** A transfer ends when this node stops leading, or leads a new term, or the core no longer wants it. */
+    private void dropStaleSenders() throws IOException {
+        for (SnapshotSender sender : List.copyOf(senders.values())) {
+            if (core.role() != Role.LEADER || core.term() != sender.term || !core.sendingSnapshotTo(sender.peer)) {
+                senders.remove(sender.peer);
+                deleteIfUnused(sender.checkpoint);
+            }
+        }
+        if (core.role() != Role.LEADER) {
+            waitingForCheckpoint.clear();
+        }
+    }
+
+    private void deleteIfUnused(SnapshotSender.Checkpoint old) {
+        boolean newest = checkpoint.isPresent() && checkpoint.get().directory().equals(old.directory());
+        boolean inUse =
+                senders.values().stream().anyMatch(s -> s.checkpoint.directory().equals(old.directory()));
+        if (newest || inUse) {
+            return;
+        }
+        try {
+            SnapshotInstall.deleteTree(env.storage(), old.directory());
+        } catch (IOException e) {
+            fail(e);
+        }
+    }
+
+    // ---- Snapshots as follower (design 10.4, 10.5) ----
+
+    private void snapshotChunk(int from, Message.InstallSnapshot chunk) throws IOException {
+        if (installCleanupTicket > 0) {
+            // The last install's leftovers are not yet deleted. Until then the receiving directory must not
+            // exist, or recovery after a crash could take it for the snapshot being installed; the leader
+            // sends the chunk again.
+            return;
+        }
+        if (pendingInstall.isPresent()) {
+            PendingInstall waiting = pendingInstall.get();
+            if (waiting.leader() == from && waiting.index() == chunk.lastIncludedIndex()) {
+                return; // a repeat of the last chunk; the answer comes once it is installed
+            }
+            cancelInstall(); // another snapshot replaces the one waiting
+        }
+        SnapshotReceiver.Progress progress = receiver.accept(from, chunk);
+        if (progress.complete().isPresent()) {
+            pendingInstall = Optional.of(
+                    new PendingInstall(from, chunk.lastIncludedIndex(), chunk.lastIncludedTerm(), progress.stored()));
+            return; // maybeInstall() runs right after this event
+        }
+        send(from, new Message.InstallSnapshotReply(core.term(), chunk.lastIncludedIndex(), progress.stored(), false));
+    }
+
+    private void cancelInstall() throws IOException {
+        pendingInstall = Optional.empty();
+        List<Entry> held = List.copyOf(heldBack);
+        heldBack.clear();
+        apply(held);
+    }
+
+    /**
+     * design 10.5, ADR 0051: install a received snapshot once the engine is idle (it must be closed). The steps are in
+     * {@link SnapshotInstall}; the Raft core resets the log; then the held-back entries after the snapshot are
+     * applied to the new engine, and the leader hears that the follower is done.
+     */
+    private void maybeInstall() throws IOException {
+        if (pendingInstall.isEmpty()) {
+            return;
+        }
+        PendingInstall install = pendingInstall.get();
+        if (install.index() <= core.commitIndex()) {
+            // design 10.6: entries from another leader reached this far meanwhile; the snapshot adds nothing
+            receiver.reset();
+            cancelInstall();
+            send(
+                    install.leader(),
+                    new Message.InstallSnapshotReply(core.term(), install.index(), install.bytes(), true));
+            return;
+        }
+        if (engine.backgroundBusy()) {
+            return; // a flush or compaction would write into the directory about to be swapped
+        }
+        observer.ifPresent(o -> o.installing(id));
+        Storage storage = env.storage();
+        String engineDirectory = options.engine().directory();
+        if (!bugs.isOn(PlantedBug.B14)) {
+            SnapshotInstall.writeIntent(storage, new SnapshotInstall.Intent(install.index(), install.term()));
+        }
+        // B14 (design 13.5): without the intent record, a crash between here and the durable mark leaves the
+        // node with half an install, and nothing at startup knows to finish it.
+        engine.close();
+        SnapshotInstall.swap(storage, engineDirectory);
+        engine = LsmEngine.open(storage, env.background(), options.engine(), bugs);
+        listenToEngine();
+        stateMachine = StateMachine.open(engine, options.maxSessions(), bugs);
+        receiver.installed();
+        pendingInstall = Optional.empty();
+        installs++;
+        step(new Input.SnapshotInstalled(install.index(), install.term()));
+        if (failure.isPresent()) {
+            return;
+        }
+        if (!bugs.isOn(PlantedBug.B14)) {
+            installCleanupTicket = log.lastAppended(); // the SNAPSHOT_MARK just written
+        } else {
+            SnapshotInstall.deleteTree(storage, SnapshotInstall.OLD); // B14: no reason to wait for anything
+        }
+        List<Entry> after =
+                heldBack.stream().filter(e -> e.index() > install.index()).toList();
+        heldBack.clear();
+        apply(after);
+        send(install.leader(), new Message.InstallSnapshotReply(core.term(), install.index(), install.bytes(), true));
     }
 
     // ---- What tests and the simulator's checkers can see ----
 
     public int id() {
-        return core.id();
+        return id;
     }
 
     public Role role() {
@@ -464,13 +988,18 @@ public final class RaftNode implements DurableLog.Listener {
         return core.lastIndex();
     }
 
+    /** See {@link RaftCore#snapshotIndex}. */
+    public long snapshotIndex() {
+        return core.snapshotIndex();
+    }
+
     public long termAt(long index) {
         return core.termAt(index);
     }
 
-    /** See {@link RaftCore#prefixHash}. */
-    public long prefixHash(long index) {
-        return core.prefixHash(index);
+    /** See {@link RaftCore#hashAfterSnapshot}. */
+    public long hashAfterSnapshot(long index) {
+        return core.hashAfterSnapshot(index);
     }
 
     public List<Entry> log() {
@@ -490,6 +1019,30 @@ public final class RaftNode implements DurableLog.Listener {
     /** The storage engine's counters. */
     public LsmEngine.Stats engineStats() {
         return engine.stats();
+    }
+
+    /** How often rare snapshot paths ran (design 14.5). */
+    public Counters counters() {
+        return new Counters(
+                logTruncations,
+                segmentDrops,
+                checkpoints,
+                snapshotsSent,
+                chunksResent,
+                transfersRestarted,
+                installs,
+                installRecoveries);
+    }
+
+    /**
+     * A hash of the state machine's contents, or empty while the held-back entries of a waiting install have
+     * not been applied: then the engine lags the applied index (ADR 0050).
+     */
+    public Optional<Long> stateDigest() throws IOException {
+        if (pendingInstall.isPresent() || !heldBack.isEmpty()) {
+            return Optional.empty();
+        }
+        return Optional.of(stateMachine.digest());
     }
 
     /** Why the node stopped, if it has. */

@@ -16,13 +16,22 @@ import java.util.List;
  * @param sendNow messages safe to send at once
  * @param committed entries to apply to the state machine, in index order
  * @param readsReady reads now safe to answer, once {@code committed} is applied
+ * @param snapshotsNeeded peers that need a snapshot, because the entries they need next were deleted (design
+ *     10.4); the node starts a transfer to each, and the core sends entries again once the follower's reply
+ *     says it is done
+ * @param snapshotChunks chunks a leader sent this follower, for the node to store (design 10.4, step 3)
  */
 public record Ready(
         List<LogRecord> toPersist,
         List<Outbound> sendAfterSync,
         List<Outbound> sendNow,
         List<Entry> committed,
-        List<ReadGrant> readsReady) {
+        List<ReadGrant> readsReady,
+        List<Integer> snapshotsNeeded,
+        List<SnapshotChunk> snapshotChunks) {
+
+    /** A chunk of a snapshot from {@code from}, to store (design 10.4). */
+    public record SnapshotChunk(int from, Message.InstallSnapshot message) {}
 
     public Ready {
         toPersist = List.copyOf(toPersist);
@@ -30,6 +39,8 @@ public record Ready(
         sendNow = List.copyOf(sendNow);
         committed = List.copyOf(committed);
         readsReady = List.copyOf(readsReady);
+        snapshotsNeeded = List.copyOf(snapshotsNeeded);
+        snapshotChunks = List.copyOf(snapshotChunks);
     }
 
     /** True if there is nothing to do. */
@@ -38,6 +49,8 @@ public record Ready(
                 && sendAfterSync.isEmpty()
                 && sendNow.isEmpty()
                 && committed.isEmpty()
-                && readsReady.isEmpty();
+                && readsReady.isEmpty()
+                && snapshotsNeeded.isEmpty()
+                && snapshotChunks.isEmpty();
     }
 }

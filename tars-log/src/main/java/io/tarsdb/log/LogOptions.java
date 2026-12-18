@@ -49,7 +49,7 @@ public record LogOptions(String directory, String fileSuffix, long segmentBytes,
     }
 
     /** The segment id in {@code fileName}, or empty if it is not one of this log's segment files. */
-    OptionalLong parseSegmentId(String fileName) {
+    public OptionalLong parseSegmentId(String fileName) {
         if (!fileName.endsWith(fileSuffix)) {
             return OptionalLong.empty();
         }

@@ -2,11 +2,14 @@ package io.tarsdb.node;
 
 import io.tarsdb.common.ByteReader;
 import io.tarsdb.common.ByteWriter;
+import io.tarsdb.common.Bytes;
 import io.tarsdb.common.DecodeException;
 import io.tarsdb.raft.Entry;
 import io.tarsdb.raft.Message;
 import io.tarsdb.raft.Message.AppendEntries;
 import io.tarsdb.raft.Message.AppendEntriesReply;
+import io.tarsdb.raft.Message.InstallSnapshot;
+import io.tarsdb.raft.Message.InstallSnapshotReply;
 import io.tarsdb.raft.Message.RequestVote;
 import io.tarsdb.raft.Message.RequestVoteReply;
 import java.util.ArrayList;
@@ -26,6 +29,8 @@ public final class MessageCodec {
     private static final int REQUEST_VOTE_REPLY = 2;
     private static final int APPEND_ENTRIES = 3;
     private static final int APPEND_ENTRIES_REPLY = 4;
+    private static final int INSTALL_SNAPSHOT = 5;
+    private static final int INSTALL_SNAPSHOT_REPLY = 6;
 
     private MessageCodec() {}
 
@@ -58,6 +63,18 @@ public final class MessageCodec {
                 out.writeVarLong(m.conflictIndex())
                         .writeVarLong(m.conflictTerm())
                         .writeVarLong(m.readContext());
+            }
+            case InstallSnapshot m -> {
+                out.writeByte(INSTALL_SNAPSHOT);
+                out.writeVarLong(m.term()).writeVarInt(m.leaderId());
+                out.writeVarLong(m.lastIncludedIndex()).writeVarLong(m.lastIncludedTerm());
+                out.writeLengthPrefixed(Bytes.ofUtf8(m.file())).writeVarLong(m.offset());
+                out.writeLengthPrefixed(m.data()).writeByte(m.done() ? 1 : 0);
+            }
+            case InstallSnapshotReply m -> {
+                out.writeByte(INSTALL_SNAPSHOT_REPLY);
+                out.writeVarLong(m.term()).writeVarLong(m.lastIncludedIndex()).writeVarLong(m.bytesStored());
+                out.writeByte(m.done() ? 1 : 0);
             }
         }
         return out.toByteArray();
@@ -99,6 +116,18 @@ public final class MessageCodec {
                             in.readVarLong(),
                             in.readVarLong(),
                             in.readVarLong());
+                case INSTALL_SNAPSHOT ->
+                    new InstallSnapshot(
+                            in.readVarLong(),
+                            in.readVarInt(),
+                            in.readVarLong(),
+                            in.readVarLong(),
+                            in.readLengthPrefixed().asUtf8(),
+                            in.readVarLong(),
+                            in.readLengthPrefixed(),
+                            readBoolean(in));
+                case INSTALL_SNAPSHOT_REPLY ->
+                    new InstallSnapshotReply(in.readVarLong(), in.readVarLong(), in.readVarLong(), readBoolean(in));
                 default -> throw new DecodeException("unknown message type");
             };
         } catch (IllegalArgumentException e) {

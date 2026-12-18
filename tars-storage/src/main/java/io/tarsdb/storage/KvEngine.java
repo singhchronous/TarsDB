@@ -8,7 +8,8 @@ import java.util.Optional;
  * The storage engine as the rest of the system sees it (design 6.1).
  *
  * <p>Reads may touch SSTables on disk, so they can fail with {@link IOException}; damage found while reading
- * is a {@link io.tarsdb.common.CorruptionException}. Checkpoints arrive with snapshots in milestone 7.
+ * is a {@link io.tarsdb.common.CorruptionException}. Checkpoints for snapshots are {@link
+ * LsmEngine#checkpoint}.
  */
 public interface KvEngine extends AutoCloseable {
 

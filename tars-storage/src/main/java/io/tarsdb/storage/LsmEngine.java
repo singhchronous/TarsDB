@@ -17,6 +17,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 
 /**
  * The storage engine in standalone mode: a write-ahead log, memtables, and SSTables in levels, recorded in a
@@ -234,6 +235,7 @@ public final class LsmEngine implements KvEngine {
     private long lastSequence;
     private long durableSequence;
     private boolean failed;
+    private boolean closed; // nothing starts after close(), not even from a callback still running
     private WriteStall stall = WriteStall.NONE;
     private Listener listener = NO_LISTENER;
 
@@ -418,6 +420,77 @@ public final class LsmEngine implements KvEngine {
         }
     }
 
+    /**
+     * A consistent, frozen copy of the engine as of one sequence (design 10.3): a directory that is itself an
+     * engine directory, holding a hard link to every SSTable of one version, and a manifest and CURRENT naming
+     * exactly those. Compaction may delete the originals; the links keep the contents.
+     *
+     * @param directory where its files are, inside the data directory
+     * @param sequence every write up to this sequence, and none after it, is in the copy; under Raft, a log index
+     * @param files the names of its files in {@code directory}, in a fixed order: SSTables by number, then
+     *     the manifest, then CURRENT
+     */
+    public record Checkpoint(String directory, long sequence, List<String> files) {
+        public Checkpoint {
+            files = List.copyOf(files);
+        }
+    }
+
+    /**
+     * Freezes the active memtable now, if it holds any write, so that a flush of everything written so far
+     * starts (design 10.3, step 1). The listener hears when it is durable.
+     */
+    public void flush() {
+        if (failed) {
+            throw new IllegalStateException("the engine has stopped after a failure (design 7.7)");
+        }
+        long newestFrozen = frozen.isEmpty()
+                ? version.flushedSequence()
+                : frozen.peekFirst().lastSequence();
+        if (lastSequence > newestFrozen) {
+            freeze();
+        }
+    }
+
+    /**
+     * Takes a checkpoint of the flushed data in {@code directory}, which must not exist yet (design 10.3,
+     * steps 2 to 4). The hard links are made now, on the event loop, while the version cannot change; the
+     * manifest and CURRENT are written and flushed in the background, and {@code done} hears the outcome on
+     * the event loop. Writes not yet flushed are not in it: call {@link #flush} first and wait for them
+     * (ADR 0051).
+     */
+    public void checkpoint(String directory, Consumer<Outcome<Checkpoint>> done) {
+        Version frozenVersion = version;
+        List<String> files = new ArrayList<>();
+        try {
+            storage.createDirectory(directory);
+            for (FileMeta file : frozenVersion.allFiles()) {
+                storage.link(options.directory() + "/" + file.fileName(), directory + "/" + file.fileName());
+            }
+        } catch (IOException | RuntimeException e) {
+            done.accept(new Outcome.Failure<>(e instanceof IOException io ? io : new IOException(e)));
+            return;
+        }
+        List<FileMeta> tables = new ArrayList<>(frozenVersion.allFiles());
+        tables.sort((a, b) -> Long.compare(a.number(), b.number()));
+        for (FileMeta file : tables) {
+            files.add(file.fileName());
+        }
+        long manifestNumber = frozenVersion.nextFileNumber();
+        Version described = frozenVersion.withNextFileNumber(manifestNumber + 1);
+        files.add(FileNames.manifest(manifestNumber));
+        files.add(FileNames.CURRENT);
+        background.submit(
+                "checkpoint " + directory,
+                () -> {
+                    // Manifest.create flushes the directory too, which makes the links durable.
+                    Manifest.create(storage, directory, manifestNumber, described)
+                            .close();
+                    return new Checkpoint(directory, described.flushedSequence(), files);
+                },
+                done);
+    }
+
     /** Who to tell when writes become durable, when the engine fails, and when back-pressure changes. */
     public void setListener(Listener listener) {
         this.listener = listener;
@@ -484,7 +557,7 @@ public final class LsmEngine implements KvEngine {
      * stop writes sooner than a full level 0 does (ADR 0034).
      */
     private void maybeStartJob() {
-        if (jobRunning || failed) {
+        if (jobRunning || failed || closed) {
             return;
         }
         if (!frozen.isEmpty()) {
@@ -615,7 +688,7 @@ public final class LsmEngine implements KvEngine {
      * manifest, so a crash before or during this only leaves orphans, which the next open deletes.
      */
     private void deleteReplacedFiles() {
-        if (deleting || replaced.isEmpty()) {
+        if (deleting || closed || replaced.isEmpty()) {
             return;
         }
         List<FileMeta> unused = new ArrayList<>();
@@ -829,6 +902,10 @@ public final class LsmEngine implements KvEngine {
         if (backgroundBusy()) {
             throw new IllegalStateException("close while background work is in flight");
         }
+        // A caller may close the engine from inside one of its listener's calls, with the engine's own work
+        // after that call still to run; once the directory is someone else's, that work must not touch it
+        // (docs/bugs/0004).
+        closed = true;
         if (log.isPresent()) {
             log.get().close();
         }

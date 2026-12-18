@@ -3,6 +3,8 @@ package io.tarsdb.server;
 import io.tarsdb.common.CorruptionException;
 import io.tarsdb.envreal.RealStorage;
 import io.tarsdb.log.LogDump;
+import io.tarsdb.node.CheckpointDescription;
+import io.tarsdb.node.RaftNode;
 import io.tarsdb.storage.EngineVerifier;
 import io.tarsdb.storage.TableDump;
 import java.io.IOException;
@@ -15,7 +17,7 @@ import java.util.List;
  * ({@code tars server}) and the client commands arrive with the real runtime in milestone 8.
  *
  * <pre>
- *   tars verify &lt;data-dir&gt;           check every checksum; exit 1 if anything is damaged
+ *   tars verify &lt;data-dir&gt;           check every checksum, checkpoints included; exit 1 if anything is damaged
  *   tars dump-sst &lt;file.sst&gt;          print an SSTable's properties and entries
  *   tars dump-log &lt;dir&gt; [suffix]      print the records of every log segment (default suffix .wal)
  * </pre>
@@ -58,12 +60,44 @@ public final class Tars {
     }
 
     private static int verify(Path dataDirectory, PrintStream out) throws IOException {
-        EngineVerifier.Report report = EngineVerifier.verify(new RealStorage(dataDirectory), "engine");
-        report.checked().forEach(line -> out.println("ok      " + line));
-        report.notes().forEach(line -> out.println("note    " + line));
-        report.problems().forEach(line -> out.println("DAMAGED " + line));
-        out.println(report.ok() ? "no damage found" : report.problems().size() + " problems: do not start this node");
-        return report.ok() ? 0 : 1;
+        RealStorage storage = new RealStorage(dataDirectory);
+        int problems = print(EngineVerifier.verify(storage, "engine"), "", out);
+        // design 10.3: each checkpoint is an engine directory of its own, with a description of every file
+        if (storage.exists(RaftNode.CHECKPOINT_DIRECTORY)) {
+            for (String name : storage.list(RaftNode.CHECKPOINT_DIRECTORY)) {
+                String directory = RaftNode.CHECKPOINT_DIRECTORY + "/" + name;
+                if (!storage.exists(directory + "/" + CheckpointDescription.FILE_NAME)) {
+                    out.println("note    " + directory + ": no description yet; startup deletes it");
+                    continue;
+                }
+                try {
+                    CheckpointDescription d = CheckpointDescription.verify(storage, directory);
+                    out.println("ok      " + directory + ": checkpoint at index " + d.index() + ", term " + d.term()
+                            + ", " + d.files().size() + " files, " + d.totalBytes() + " bytes");
+                } catch (CorruptionException e) {
+                    out.println("DAMAGED " + directory + ": " + e.getMessage());
+                    problems++;
+                    continue;
+                }
+                problems += print(EngineVerifier.verify(storage, directory), directory + "/", out);
+            }
+        }
+        // design 10.5, 11.4: what a crash during a snapshot leaves, and what startup does with it
+        if (storage.exists("incoming")) {
+            out.println("note    incoming: a snapshot partly received; startup deletes it");
+        }
+        if (storage.exists("INSTALL")) {
+            out.println("note    INSTALL: a snapshot install was interrupted; startup finishes it");
+        }
+        out.println(problems == 0 ? "no damage found" : problems + " problems: do not start this node");
+        return problems == 0 ? 0 : 1;
+    }
+
+    private static int print(EngineVerifier.Report report, String prefix, PrintStream out) {
+        report.checked().forEach(line -> out.println("ok      " + prefix + line));
+        report.notes().forEach(line -> out.println("note    " + prefix + line));
+        report.problems().forEach(line -> out.println("DAMAGED " + prefix + line));
+        return report.problems().size();
     }
 
     private static int dumpSst(Path file, PrintStream out) throws IOException {
@@ -79,7 +113,7 @@ public final class Tars {
 
     private static int usage(PrintStream err) {
         err.println("usage:");
-        err.println("  tars verify <data-dir>          check every checksum; exit 1 if anything is damaged");
+        err.println("  tars verify <data-dir>          check every checksum, checkpoints included; exit 1 if damaged");
         err.println("  tars dump-sst <file.sst>        print an SSTable's properties and entries");
         err.println("  tars dump-log <dir> [suffix]    print the records of every log segment (default .wal)");
         return 2;

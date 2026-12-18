@@ -31,11 +31,16 @@ import java.util.TreeSet;
  *   at 7.000s clock 1 x1.050 for 2.000s        node 1's clock runs 5% fast
  *   at 7.200s clock-leader x0.400 for 9.000s   while it lasts, any node that leads has its clock at 0.4
  *   at 7.500s clock-jump 3 +1.500s             node 3's clock leaps 1.5 s forward
+ *   at 7.600s sync-fail 2 for 1.000s           node 2's fsyncs may fail; it is then restarted
+ *   at 7.700s crash-install 1 restart-after 0.300s  node 1 crashes part-way through its next snapshot install
+ *   at 7.800s flip 3 restart-after 0.500s      node 3 crashes, and a bit of its Raft log flips
  * calm
  * </pre>
  *
  * <p>Times are seconds with exactly three decimals. Lines starting with {@code #} are comments. A fault
- * whose duration runs past the end of its chaos phase ends with the phase.
+ * whose duration runs past the end of its chaos phase ends with the phase. Every {@code flip} in a plan names the
+ * same node: a correct node refuses to start from a damaged log, so the plan loses that node for good, and
+ * one is all a cluster of three can spare (ADR 0050).
  */
 public record FaultPlan(int nodes, List<Phase> phases) {
 
@@ -50,6 +55,7 @@ public record FaultPlan(int nodes, List<Phase> phases) {
         if (phases.isEmpty() || !(phases.getLast() instanceof Phase.Calm)) {
             throw new IllegalArgumentException("a plan must end with a calm phase");
         }
+        TreeSet<Integer> flipped = new TreeSet<>();
         for (Phase phase : phases) {
             if (phase instanceof Phase.Chaos chaos) {
                 for (Timed timed : chaos.faults()) {
@@ -58,8 +64,14 @@ public record FaultPlan(int nodes, List<Phase> phases) {
                             throw new IllegalArgumentException("no node " + n + " in a cluster of " + nodes);
                         }
                     });
+                    if (timed.fault() instanceof Fault.Flip flip) {
+                        flipped.add(flip.node());
+                    }
                 }
             }
+        }
+        if (flipped.size() > 1) {
+            throw new IllegalArgumentException("every flip in a plan must name the same node: " + flipped);
         }
     }
 
@@ -272,6 +284,46 @@ public record FaultPlan(int nodes, List<Phase> phases) {
                 return List.of(node);
             }
         }
+
+        /**
+         * While this lasts, each fsync on the node's disk fails with some probability, and loses what it was
+         * to write (design 12.4). A correct node stops at the first failure (design 7.7) and is restarted; when
+         * the fault ends, the node crashes and restarts anyway, so writes it wrongly trusted are lost
+         * (planted bug B15).
+         */
+        record SyncFail(int node, long durationNanos) implements Fault {
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of(node);
+            }
+        }
+
+        /**
+         * The next time the node installs a snapshot, it crashes at a disk operation the seed picks, part-way
+         * through the install or the clean-up after it, and restarts after the delay (design 10.5; planted bug
+         * B14).
+         */
+        record CrashInstall(int node, long restartAfterNanos) implements Fault {
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of(node);
+            }
+        }
+
+        /**
+         * The node crashes, one bit in the middle of its Raft log flips (design 12.4), and it restarts after the
+         * delay. A correct node refuses to start (design 7.8) and stays down; planted bug B13 takes the damage
+         * for a torn tail and runs on without what followed it.
+         */
+        record Flip(int node, long restartAfterNanos) implements Fault {
+
+            @Override
+            public List<Integer> nodesNamed() {
+                return List.of(node);
+            }
+        }
     }
 
     // ---- Text form ----
@@ -319,6 +371,10 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             case Fault.ClockJump j -> "clock-jump " + j.node() + " +" + seconds(j.jumpNanos());
             case Fault.ClockSkewLeader k ->
                 String.format(Locale.ROOT, "clock-leader x%.3f for %s", k.rate(), seconds(k.durationNanos()));
+            case Fault.SyncFail f -> "sync-fail " + f.node() + " for " + seconds(f.durationNanos());
+            case Fault.CrashInstall c ->
+                "crash-install " + c.node() + " restart-after " + seconds(c.restartAfterNanos());
+            case Fault.Flip f -> "flip " + f.node() + " restart-after " + seconds(f.restartAfterNanos());
         };
     }
 
@@ -436,6 +492,21 @@ public record FaultPlan(int nodes, List<Phase> phases) {
                 expectLength(w, 6);
                 yield new Fault.Crash(Integer.parseInt(w[3]), parseSeconds(w[5]));
             }
+            case "sync-fail" -> {
+                expect(w, 4, "for");
+                expectLength(w, 6);
+                yield new Fault.SyncFail(Integer.parseInt(w[3]), parseSeconds(w[5]));
+            }
+            case "crash-install" -> {
+                expect(w, 4, "restart-after");
+                expectLength(w, 6);
+                yield new Fault.CrashInstall(Integer.parseInt(w[3]), parseSeconds(w[5]));
+            }
+            case "flip" -> {
+                expect(w, 4, "restart-after");
+                expectLength(w, 6);
+                yield new Fault.Flip(Integer.parseInt(w[3]), parseSeconds(w[5]));
+            }
             case "pause" -> {
                 expect(w, 4, "for");
                 expectLength(w, 6);
@@ -509,6 +580,39 @@ public record FaultPlan(int nodes, List<Phase> phases) {
             phases.add(new Phase.Calm());
         }
         return new FaultPlan(nodes, phases);
+    }
+
+    /**
+     * This plan with disk faults added to its chaos phases (ADR 0050): fsync failures, crashes aimed at
+     * snapshot installs, and, in a third of plans, bit flips on one node. Drawn from their own random source,
+     * so the other faults of a seed's plan stay as they were before disk faults existed.
+     */
+    public FaultPlan withDiskFaults(RandomSource random) {
+        boolean flips = random.chance(1.0 / 3);
+        int victim = 1 + random.nextInt(nodes);
+        List<Phase> changed = new ArrayList<>();
+        for (Phase phase : phases) {
+            if (!(phase instanceof Phase.Chaos chaos)) {
+                changed.add(phase);
+                continue;
+            }
+            long ms = chaos.durationNanos() / 1_000_000L;
+            List<Timed> faults = new ArrayList<>(chaos.faults());
+            int count = random.nextInt(4);
+            for (int i = 0; i < count; i++) {
+                int node = 1 + random.nextInt(nodes);
+                long restart = millis(random.nextLongBetween(100, 3_000));
+                Fault fault = switch (random.nextInt(4)) {
+                    case 0 -> new Fault.SyncFail(node, millis(random.nextLongBetween(200, 3_000)));
+                    case 1 -> flips ? new Fault.Flip(victim, restart) : new Fault.CrashInstall(node, restart);
+                    default -> new Fault.CrashInstall(node, restart);
+                };
+                faults.add(new Timed(millis(random.nextLong(ms)), fault));
+            }
+            faults.sort((a, b) -> Long.compare(a.atNanos(), b.atNanos()));
+            changed.add(new Phase.Chaos(chaos.durationNanos(), faults));
+        }
+        return new FaultPlan(nodes, changed);
     }
 
     private static Fault randomFault(RandomSource random, int nodes, Clocks clocks) {

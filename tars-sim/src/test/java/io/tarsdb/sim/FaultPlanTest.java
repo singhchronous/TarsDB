@@ -26,6 +26,9 @@ class FaultPlanTest {
               at 7.000s clock 1 x0.900 for 2.000s
               at 7.200s clock-leader x0.400 for 1.000s
               at 7.500s clock-jump 2 +1.200s
+              at 7.600s sync-fail 1 for 1.000s
+              at 7.700s crash-install 2 restart-after 0.300s
+              at 7.800s flip 3 restart-after 0.500s
             calm
             """;
 
@@ -34,7 +37,7 @@ class FaultPlanTest {
         FaultPlan plan = FaultPlan.parse(EXAMPLE);
         assertEquals(3, plan.nodes());
         FaultPlan.Phase.Chaos chaos = (FaultPlan.Phase.Chaos) plan.phases().getFirst();
-        assertEquals(12, chaos.faults().size());
+        assertEquals(15, chaos.faults().size());
         assertEquals(
                 new FaultPlan.Fault.Bridge(2, List.of(1), List.of(3), 2_000_000_000L),
                 chaos.faults().get(2).fault());
@@ -52,6 +55,15 @@ class FaultPlanTest {
         assertEquals(
                 new FaultPlan.Fault.ClockJump(2, 1_200_000_000L),
                 chaos.faults().get(11).fault());
+        assertEquals(
+                new FaultPlan.Fault.SyncFail(1, 1_000_000_000L),
+                chaos.faults().get(12).fault());
+        assertEquals(
+                new FaultPlan.Fault.CrashInstall(2, 300_000_000L),
+                chaos.faults().get(13).fault());
+        assertEquals(
+                new FaultPlan.Fault.Flip(3, 500_000_000L),
+                chaos.faults().get(14).fault());
         assertEquals(EXAMPLE.replace("# a comment\n", ""), plan.format());
     }
 
@@ -59,7 +71,8 @@ class FaultPlanTest {
     void everyGeneratedPlanSurvivesARoundTrip() {
         for (long seed = 1; seed <= 500; seed++) {
             for (FaultPlan.Clocks clocks : FaultPlan.Clocks.values()) {
-                FaultPlan plan = FaultPlan.generate(new SplitMix64(seed), clocks);
+                FaultPlan plan = FaultPlan.generate(new SplitMix64(seed), clocks)
+                        .withDiskFaults(new SplitMix64(seed).fork("disk"));
                 assertEquals(plan, FaultPlan.parse(plan.format()), plan.format());
             }
         }
@@ -106,6 +119,34 @@ class FaultPlanTest {
         assertError(
                 "tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n  at 0.100s partition 1 2 | 2 3 for 1.000s\ncalm\n",
                 "both groups");
+        assertError(
+                "tarsdb-fault-plan 1\nnodes 3\nchaos 2.000s\n  at 0.100s flip 1 restart-after 1.000s\n"
+                        + "  at 0.200s flip 2 restart-after 1.000s\ncalm\n",
+                "same node");
+    }
+
+    @Test
+    void diskFaultsLeaveTheOtherFaultsAsTheyWere() {
+        // ADR 0050: disk faults are drawn from their own random source and only added
+        int added = 0;
+        for (long seed = 1; seed <= 200; seed++) {
+            FaultPlan plan = FaultPlan.generate(new SplitMix64(seed), FaultPlan.Clocks.WILD);
+            FaultPlan withDisk = plan.withDiskFaults(new SplitMix64(seed).fork("disk"));
+            for (int i = 0; i < plan.phases().size(); i++) {
+                if (plan.phases().get(i) instanceof FaultPlan.Phase.Chaos chaos) {
+                    FaultPlan.Phase.Chaos more =
+                            (FaultPlan.Phase.Chaos) withDisk.phases().get(i);
+                    List<FaultPlan.Timed> others = more.faults().stream()
+                            .filter(t -> !(t.fault() instanceof FaultPlan.Fault.SyncFail
+                                    || t.fault() instanceof FaultPlan.Fault.CrashInstall
+                                    || t.fault() instanceof FaultPlan.Fault.Flip))
+                            .toList();
+                    assertEquals(chaos.faults(), others);
+                    added += more.faults().size() - others.size();
+                }
+            }
+        }
+        assertTrue(added > 200, "disk faults added: " + added);
     }
 
     private static void assertError(String text, String expected) {

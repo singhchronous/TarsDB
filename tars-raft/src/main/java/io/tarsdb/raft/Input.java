@@ -33,4 +33,17 @@ public sealed interface Input {
             }
         }
     }
+
+    /**
+     * The node has installed a snapshot it received, as of {@code index} and {@code term} (design 10.5, step 3):
+     * the storage engine now holds everything up to {@code index}, durably. The core resets its log to start
+     * after it. A node restarting after a crash mid-install hands in the same input (design 10.5, step 4).
+     */
+    record SnapshotInstalled(long index, long term) implements Input {}
+
+    /**
+     * The node's local log truncation (design 10.2): the engine holds every entry up to {@code index}, which is
+     * committed and old enough, so the core may forget them.
+     */
+    record Compact(long index) implements Input {}
 }

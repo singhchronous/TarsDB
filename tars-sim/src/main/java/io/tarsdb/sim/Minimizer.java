@@ -219,6 +219,9 @@ public final class Minimizer {
             case Fault.ClockSkewLeader k -> k.durationNanos();
             case Fault.ClockJump j -> j.jumpNanos();
             case Fault.Crash c -> c.restartAfterNanos();
+            case Fault.SyncFail f -> f.durationNanos();
+            case Fault.CrashInstall c -> c.restartAfterNanos();
+            case Fault.Flip f -> f.restartAfterNanos();
         };
         long h = d / 2;
         if (h < SHORTEST_NANOS) {
@@ -238,6 +241,9 @@ public final class Minimizer {
                     case Fault.ClockSkewLeader k -> new Fault.ClockSkewLeader(k.rate(), h);
                     case Fault.ClockJump j -> new Fault.ClockJump(j.node(), h);
                     case Fault.Crash c -> new Fault.Crash(c.node(), h);
+                    case Fault.SyncFail f -> new Fault.SyncFail(f.node(), h);
+                    case Fault.CrashInstall c -> new Fault.CrashInstall(c.node(), h);
+                    case Fault.Flip f -> new Fault.Flip(f.node(), h);
                 });
     }
 }

@@ -7,6 +7,7 @@ import io.tarsdb.common.CorruptionException;
 import io.tarsdb.common.DecodeException;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.common.XxHash64;
 import io.tarsdb.common.protocol.ClientCodec;
 import io.tarsdb.common.protocol.Result;
 import io.tarsdb.raft.Entry;
@@ -83,6 +84,22 @@ public final class StateMachine {
     /** The last entry applied: the engine's last sequence (design 11.4). */
     public long appliedIndex() {
         return engine.lastSequence();
+    }
+
+    /**
+     * A hash of everything the engine holds: every key and value, the node's own included. Two nodes that
+     * applied the same entries, or installed a snapshot of them, hold the same state, so their digests at one
+     * applied index must be equal: the simulator's convergence check (ADR 0050).
+     */
+    public long digest() throws IOException {
+        long hash = 0;
+        try (KvIterator it = engine.iterator()) {
+            for (it.seekToFirst(); it.isValid(); it.next()) {
+                long keyHash = XxHash64.hash(it.key());
+                hash = hash * 0x9E3779B97F4A7C15L + (keyHash ^ Long.rotateLeft(XxHash64.hash(it.value()), 17));
+            }
+        }
+        return hash;
     }
 
     /** A client's key's current value. */

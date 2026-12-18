@@ -7,18 +7,20 @@ import static org.junit.jupiter.api.Assertions.fail;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
 import io.tarsdb.common.protocol.ReadMode;
+import io.tarsdb.node.RaftNode;
 import io.tarsdb.sim.cli.TarsSim;
 import java.util.Arrays;
 import java.util.Locale;
 import org.junit.jupiter.api.Test;
 
 /**
- * The exit conditions of milestones 4 to 6 (design 17.1): across thousands of seeds with partitions, crashes,
- * message faults, pauses and clock faults, never two leaders in a term, a leader always emerges in calm
- * phases, the Raft invariants always hold, and the clients' whole history is linearizable, whether they read
- * by ReadIndex or by lease. Plus the checks that make that claim mean something: runs are deterministic,
- * plans really contain the faults, a saved plan replays the same run, and the simulator catches the planted
- * bugs B1 to B9 and B16 (design 13.5).
+ * The exit conditions of milestones 4 to 7 (design 17.1): across thousands of seeds with partitions, crashes,
+ * message faults, pauses, clock faults and disk faults, never two leaders in a term, a leader always emerges in
+ * calm phases, the Raft invariants always hold, nodes that applied the same entries hold the same data, and
+ * the clients' whole history is linearizable, whether they read by ReadIndex or by lease; lagging followers
+ * catch up by snapshot. Plus the checks that make that claim mean something: runs are deterministic, plans
+ * really contain the faults, every snapshot path really runs (design 14.5), a saved plan replays the same
+ * run, and the simulator catches the planted bugs B1 to B9 and B13 to B16 (design 13.5).
  *
  * <p>Seeds run in parallel, one simulation per thread, as {@code tars-sim run} runs them (design 12.9).
  */
@@ -43,6 +45,7 @@ class ClusterSimulationTest {
         int lanSeeds = 0;
         int fiveNodeSeeds = 0;
         int smallBatchSeeds = 0;
+        int shortLogSeeds = 0;
         long operations = 0;
         long indeterminate = 0;
         long committed = 0;
@@ -52,11 +55,17 @@ class ClusterSimulationTest {
         int mostClients = 0;
         int fewestKeys = Integer.MAX_VALUE;
         int mostKeys = 0;
+        long diskFaults = 0;
+        long lostNodes = 0;
+        RaftNode.Counters snapshots = RaftNode.Counters.ZERO;
         for (ClusterSimulation.Result r : TarsSim.runSeeds(1, SEEDS, PlantedBugs.none(), THREADS)) {
             if (!r.passed()) {
                 fail(ClusterSimulation.report(r));
             }
             timeFaults += r.timeFaults();
+            diskFaults += r.diskFaults();
+            lostNodes += r.lostNodes();
+            snapshots = snapshots.plus(r.snapshots());
             leaseSeeds += r.readMode() == ReadMode.LEASE ? 1 : 0;
             fewestClients = Math.min(fewestClients, r.clients());
             mostClients = Math.max(mostClients, r.clients());
@@ -76,6 +85,7 @@ class ClusterSimulationTest {
             lanSeeds += r.lan() ? 1 : 0;
             fiveNodeSeeds += r.nodes() == 5 ? 1 : 0;
             smallBatchSeeds += r.smallBatches() ? 1 : 0;
+            shortLogSeeds += r.shortLogs() ? 1 : 0;
             operations += r.operations();
             indeterminate += r.indeterminate();
             committed += r.committed();
@@ -112,6 +122,13 @@ class ClusterSimulationTest {
                 mostClients,
                 fewestKeys,
                 mostKeys);
+        System.out.printf(
+                Locale.ROOT,
+                "snapshots: %d seeds with short logs, %d disk faults (%d nodes lost to bit flips); %s%n",
+                shortLogSeeds,
+                diskFaults,
+                lostNodes,
+                snapshots);
         assertTrue(chaos >= SEEDS, "every seed has at least one chaos phase");
         assertTrue(crashes > 4_000, "crashes: " + crashes);
         assertTrue(linkFaults > 10_000, "link faults: " + linkFaults);
@@ -120,6 +137,7 @@ class ClusterSimulationTest {
         assertTrue(duplicated > 0);
         assertTrue(lanSeeds > SEEDS / 3 && fiveNodeSeeds > SEEDS / 3, "both networks and both sizes are used");
         assertTrue(smallBatchSeeds > SEEDS / 3, "both batch limits are used");
+        assertTrue(shortLogSeeds > SEEDS / 3 && shortLogSeeds < SEEDS * 2 / 3, "short and long logs are both used");
         assertTrue(operations > 200L * SEEDS, "client operations: " + operations);
         assertTrue(indeterminate > 0, "some writes end indeterminate, so the checker meets them");
         assertTrue(committed > 100L * SEEDS, "entries committed: " + committed);
@@ -130,6 +148,15 @@ class ClusterSimulationTest {
         assertEquals(10, mostClients);
         assertEquals(5, fewestKeys);
         assertEquals(20, mostKeys);
+        // design 14.5: a rare path that never ran is untested, however many seeds pass
+        assertTrue(diskFaults > SEEDS / 2, "disk faults: " + diskFaults);
+        assertTrue(lostNodes > 0, "bit flips that stopped a node: " + lostNodes);
+        assertTrue(snapshots.installs() > 0, "snapshots installed: " + snapshots);
+        assertTrue(snapshots.installRecoveries() > 0, "interrupted installs recovered: " + snapshots);
+        assertTrue(snapshots.chunksResent() > 0, "transfers resumed after a lost chunk: " + snapshots);
+        assertTrue(snapshots.transfersRestarted() > 0, "transfers restarted after a follower restart: " + snapshots);
+        assertTrue(snapshots.logTruncations() > 0, "log truncations: " + snapshots);
+        assertTrue(snapshots.segmentDrops() > 0, "log segments deleted: " + snapshots);
     }
 
     @Test
@@ -196,6 +223,24 @@ class ClusterSimulationTest {
     @Test
     void catchesPlantedBugB9SessionDuplicateCheckDisabled() {
         assertCaught(PlantedBug.B9, 300, "linearizability");
+    }
+
+    @Test
+    void catchesPlantedBugB13MidFileLogCorruptionTreatedAsATornTail() {
+        // the log loses entries the state machine has applied, or a term it had promised
+        assertCaught(PlantedBug.B13, 300, "node failure", "monotonic term", "durability before promise");
+    }
+
+    @Test
+    void catchesPlantedBugB14SnapshotInstallWithoutTheIntentRecord() {
+        // a crash mid-install leaves the engine and the log out of step, and nothing at startup mends it
+        assertCaught(PlantedBug.B14, 300, "node failure");
+    }
+
+    @Test
+    void catchesPlantedBugB15FsyncErrorIgnored() {
+        // what the failed fsync dropped is missing after the next crash: a hole in the log, or a lost term
+        assertCaught(PlantedBug.B15, 300, "node failure", "monotonic term", "durability before promise");
     }
 
     @Test

@@ -104,6 +104,7 @@ public final class SimDisk implements Storage {
     private final List<Dir> dirs = new ArrayList<>(List.of(root));
     private final TreeSet<String> locks = new TreeSet<>();
     private long syncFailuresInjected;
+    private boolean crashTriggered;
     private long generation; // increases at every crash; handles from before it stop working
     private long crashCountdown; // 0 = no crash planned
     private long operations;
@@ -137,6 +138,11 @@ public final class SimDisk implements Storage {
         this.crashCountdown = count;
     }
 
+    /** True once a crash planned by {@link #crashBeforeOperation} has happened, until {@link #crash}. */
+    public boolean crashTriggered() {
+        return crashTriggered;
+    }
+
     /**
      * Applies a crash: decides what pending data survives, then makes the result durable. Every file handle
      * opened before the crash stops working, and every lock is released, as when a process dies.
@@ -144,6 +150,7 @@ public final class SimDisk implements Storage {
     public void crash() {
         generation++;
         crashCountdown = 0;
+        crashTriggered = false;
         locks.clear();
         for (Inode inode : inodes) {
             crashFile(inode);
@@ -287,8 +294,11 @@ public final class SimDisk implements Storage {
         Dir fromDir = parentDir(from);
         Dir toDir = parentDir(to);
         Node node = fromDir.current.get(name(from));
-        if (!(node instanceof Node.File)) {
-            throw new IOException("no such file: " + from);
+        if (node == null) {
+            throw new IOException("no such file or directory: " + from);
+        }
+        if (node instanceof Node.Directory && toDir.current.containsKey(name(to))) {
+            throw new IOException("cannot rename a directory over an existing name: " + to);
         }
         if (fromDir == toDir) {
             change(fromDir, new DirOp.Rename(name(from), name(to))); // one change: atomic in a crash
@@ -467,6 +477,7 @@ public final class SimDisk implements Storage {
         operations++;
         trace.record(name + description);
         if (crashCountdown > 0 && --crashCountdown == 0) {
+            crashTriggered = true;
             throw new SimulatedCrash("before disk operation " + operations + " (" + description + ")");
         }
     }

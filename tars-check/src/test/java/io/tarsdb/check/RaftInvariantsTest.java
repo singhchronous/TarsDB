@@ -128,4 +128,32 @@ class RaftInvariantsTest {
         checker.voteGranted(2, 4, 1, 4, 1); // the same vote again is fine
         assertViolation("one vote per term", () -> checker.voteGranted(2, 4, 3, 4, 3));
     }
+
+    private static NodeView snapshotNode(int id, long commit, long snapshotIndex, long snapshotTerm, EntryId... log) {
+        return new NodeView(
+                id, false, 3, 3, commit, commit, RaftInvariants.LogView.of(snapshotIndex, snapshotTerm, List.of(log)));
+    }
+
+    @Test
+    void logsAfterDifferentSnapshotPointsAreComparedWhereBothHoldEntries() {
+        // ADR 0049: node 2's log starts after index 2; the committed log up to 2 stands in for its first entries
+        RaftInvariants checker = new RaftInvariants();
+        EntryId[] four = {new EntryId(1, 1), new EntryId(2, 1), new EntryId(3, 2), new EntryId(4, 2)};
+        checker.check(List.of(committedNode(1, false, 3, 3, 3, four)));
+        checker.check(List.of(
+                committedNode(1, false, 3, 3, 3, four),
+                snapshotNode(2, 3, 2, 1, new EntryId(3, 2), new EntryId(4, 2))));
+        assertViolation(
+                "log matching",
+                () -> checker.check(List.of(
+                        committedNode(1, false, 3, 3, 3, four),
+                        snapshotNode(3, 2, 2, 1, new EntryId(3, 3), new EntryId(4, 2)))));
+    }
+
+    @Test
+    void aSnapshotPastAnythingEverCommitted() {
+        RaftInvariants checker = new RaftInvariants();
+        checker.check(List.of(committedNode(1, false, 3, 1, 1, new EntryId(1, 1), new EntryId(2, 1))));
+        assertViolation("state machine safety", () -> checker.check(List.of(snapshotNode(2, 2, 2, 1))));
+    }
 }

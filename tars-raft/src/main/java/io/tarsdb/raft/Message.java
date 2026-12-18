@@ -1,12 +1,11 @@
 package io.tarsdb.raft;
 
+import io.tarsdb.common.Bytes;
 import java.util.List;
 
 /**
  * The messages Raft nodes send each other (design 8.9). The interface is sealed, so a switch over the
  * message type must cover every case or the code does not compile.
- *
- * <p>InstallSnapshot and its reply arrive with snapshots in milestone 7.
  */
 public sealed interface Message {
 
@@ -61,4 +60,38 @@ public sealed interface Message {
     record AppendEntriesReply(
             long term, boolean success, long matchIndex, long conflictIndex, long conflictTerm, long readContext)
             implements Message {}
+
+    /**
+     * One chunk of a snapshot (design 8.9, 10.4): the leader's storage-engine files as of index
+     * {@code lastIncludedIndex}, sent one chunk at a time to a follower whose next entry the leader has deleted.
+     *
+     * <p>The files go in a fixed order, the checkpoint's description first (ADR 0048). {@code offset} is where
+     * {@code data} starts in {@code file}.
+     *
+     * @param lastIncludedTerm the term of the entry at {@code lastIncludedIndex}
+     * @param done true on the last chunk of the last file
+     */
+    record InstallSnapshot(
+            long term,
+            int leaderId,
+            long lastIncludedIndex,
+            long lastIncludedTerm,
+            String file,
+            long offset,
+            Bytes data,
+            boolean done)
+            implements Message {}
+
+    /**
+     * The answer to an {@link InstallSnapshot} (design 8.9).
+     *
+     * <p>The design gives the term and the bytes stored. Two fields are added (ADR 0048): the snapshot's index,
+     * so a late reply about an older snapshot is not taken for the current one, and {@code done}: the follower
+     * has installed the snapshot, or already held everything in it, so the leader may go back to sending
+     * entries after it.
+     *
+     * @param bytesStored how much of the snapshot, counted across all its files in order, the follower has
+     *     stored; the leader sends from there, so a broken transfer resumes where it stopped (design 10.4)
+     */
+    record InstallSnapshotReply(long term, long lastIncludedIndex, long bytesStored, boolean done) implements Message {}
 }

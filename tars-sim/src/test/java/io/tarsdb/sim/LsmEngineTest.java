@@ -319,4 +319,59 @@ class LsmEngineTest {
             return new String(data, StandardCharsets.US_ASCII);
         }
     }
+
+    @Test
+    void aCheckpointIsAnEngineDirectoryThatOutlivesCompactionAndACrash() throws IOException {
+        // design 10.3: hard links to one version's SSTables, plus a manifest naming exactly them
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(3), SimDisk.Faults.none(), trace);
+        LsmEngine.Options options = new LsmEngine.Options(
+                        "engine",
+                        4096,
+                        300,
+                        128,
+                        1 << 12,
+                        4,
+                        1 << 20,
+                        new CompactionOptions(2, 6, 10, 1024, 2, 512),
+                        false)
+                .withoutWriteAheadLog();
+        Process first = new Process(disk, trace, 3, options);
+        TreeMap<Bytes, Bytes> model = fill(first, 400);
+        first.engine.flush();
+        first.kernel.runUntilIdle();
+        assertEquals(first.engine.lastSequence(), first.engine.flushedSequence(), "flush() flushed everything");
+        List<LsmEngine.Checkpoint> taken = new ArrayList<>();
+        first.engine.checkpoint(
+                "copy",
+                outcome ->
+                        taken.add(((io.tarsdb.env.TaskRunner.Outcome.Success<LsmEngine.Checkpoint>) outcome).value()));
+        first.kernel.runUntilIdle();
+        LsmEngine.Checkpoint checkpoint = taken.getFirst();
+        assertEquals(400, checkpoint.sequence());
+        assertEquals("CURRENT", checkpoint.files().getLast());
+        assertEquals(checkpoint.files().size(), disk.list("copy").size(), "the listed files, and only those");
+
+        fill(first, 400); // more flushes and compactions delete the originals
+        assertTrue(first.engine.stats().filesDeleted() > 0);
+        disk.crash();
+
+        Process copy = new Process(
+                disk,
+                trace,
+                4,
+                new LsmEngine.Options(
+                                "copy",
+                                4096,
+                                300,
+                                128,
+                                1 << 12,
+                                4,
+                                1 << 20,
+                                new CompactionOptions(2, 6, 10, 1024, 2, 512),
+                                false)
+                        .withoutWriteAheadLog());
+        assertEquals(400, copy.engine.lastSequence());
+        assertMatches(copy.engine, model);
+    }
 }

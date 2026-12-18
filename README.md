@@ -5,12 +5,15 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 6 of 10** (reads and hardening). A single-node LSM store that survives 10,000 simulated
-> crashes, and a Raft-replicated store checked across 2,000 simulated clusters with partitions, message loss,
-> duplication, crashes, process pauses and clocks that drift or jump. Simulated clients write and read through
-> the real client library, by ReadIndex or by lease. Over two million client operations are checked
-> linearizable, the Raft invariants hold after every event, and the planted bugs B1 to B9 and B16 are each
-> caught. A failing seed comes with a report and a fault plan that can be minimised. Next: snapshots.
+> Status: **milestone 7 of 10** (snapshots). A single-node LSM store that survives 10,000 simulated crashes,
+> and a Raft-replicated store checked across 2,000 simulated clusters with partitions, message loss,
+> duplication, crashes, process pauses, clocks that drift or jump, failed fsyncs and flipped bits. Logs are
+> truncated, and followers that fall behind catch up by snapshot: the engine's files, sent in chunks and
+> installed atomically. Simulated clients write and read through the real client library, by ReadIndex or by
+> lease. Over two million client operations are checked linearizable, the Raft invariants hold after every
+> event, nodes that applied the same entries hold the same data, and the planted bugs B1 to B9 and B13 to B16
+> are each caught. A failing seed comes with a report and a fault plan that can be minimised. Next: the real
+> runtime.
 
 ## Build
 
@@ -82,12 +85,23 @@ chaos 8.000s
   at 7.000s clock 1 x0.900 for 2.000s
   at 7.200s clock-leader x0.400 for 1.000s
   at 7.500s clock-jump 2 +1.200s
+  at 7.600s sync-fail 1 for 1.000s
+  at 7.700s crash-install 2 restart-after 0.300s
 calm
 ```
 
 Faults include partitions, one-way cuts, slow links, message loss and crashes. Churn cuts off each new
 leader as soon as it wins or as soon as it commits. A node can also freeze (a long garbage-collection pause),
-and its clock can run fast or slow, or leap forward; `clock-leader` slows whichever node leads.
+and its clock can run fast or slow, or leap forward; `clock-leader` slows whichever node leads. Disks fail
+too: `sync-fail` makes fsyncs fail, `crash-install` crashes a node part-way through its next snapshot install,
+and `flip` damages one bit of a node's Raft log, after which a correct node refuses to start.
+
+Half the seeds keep only 4 to 64 entries of log, so lagging followers constantly need snapshots. A snapshot is a
+checkpoint of the engine: hard links to its SSTables, a manifest, and a description with every file's size
+and checksum. The leader streams it in chunks; a lost chunk is resent and the transfer resumes where the
+follower stopped. The follower installs it with an intent record and two renames, so a crash at any step
+leaves the old engine or the new one, never neither. `tars-sim run` counts how often each of these paths ran,
+and the test fails if any count is zero.
 
 Simulated clients run throughout, through the real client library: 3 to 10 of them on 5 to 20 keys, with a
 mix of puts, deletes, compare-and-sets and reads that each seed chooses. They record when each operation
@@ -107,7 +121,10 @@ After every event, a checker looks inside every node at once for the Raft invari
 - no term or commit index going backwards;
 - no vote or acknowledgement promised before it is on disk;
 - matching logs, and committed entries never lost by a later leader;
-- the same entry applied at each index everywhere.
+- the same entry applied at each index everywhere, and no snapshot past what was committed.
+
+At the end of each calm phase, nodes that applied the same entries must hold the same data, whether they
+applied each entry or installed a snapshot.
 
 At the end, every client reads every key, and a
 [linearizability checker](tars-check/src/main/java/io/tarsdb/check/LinearizabilityChecker.java) searches for
@@ -131,6 +148,9 @@ planted bugs to check each is caught:
 - B7: lease reads while clocks drift far more than leases allow
 - B8: a read answered before the new leader has committed an entry of its term
 - B9: no duplicate check for retried writes
+- B13: log damage in the middle of a file taken for a torn tail
+- B14: a snapshot installed without the intent record
+- B15: a failed fsync ignored
 - B16: every node waits the same election timeout
 
 ## Determinism rules
@@ -165,12 +185,12 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 | `tars-log` | Durable append-only log: checksummed records, segments, group commit, torn-tail recovery | 1 |
 | `tars-storage` | LSM storage engine: memtables, SSTables with bloom filters, block and table caches, manifest, scans, compaction, verifier | 1–3 |
 | `tars-raft` | Raft core: elections, PreVote, CheckQuorum (4); replication, commit, ReadIndex (5); snapshots (7) | 4–7 |
-| `tars-node` | Raft node and message codec (4); state machine, sessions, event loop (5) | 4–5 |
+| `tars-node` | Raft node and message codec (4); state machine, sessions, event loop (5); checkpoints, snapshot transfer and install, log truncation (7) | 4–7 |
 | `tars-client` | Client library: leader discovery, retries with backoff, sessions | 5 |
 | `tars-env-real` | Real files, event loop and worker threads (3); TCP and clock | 3, 8 |
-| `tars-server` | `tars` command-line tools (3); server process | 3, 8 |
+| `tars-server` | `tars` command-line tools (3), checkpoint verification (7); server process | 3, 7, 8 |
 | `tars-check` | Raft invariant checker (4); linearizability checker (5) | 4–6 |
-| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5); clocks, pauses, minimiser, command line (6) | 1–7 |
+| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5); clocks, pauses, minimiser, command line (6); disk faults, convergence, coverage counters (7) | 1–7 |
 | `tars-bench` | Engine benchmarks against RocksDB (3); cluster benchmarks | 3, 9 |
 
 ## Documents
