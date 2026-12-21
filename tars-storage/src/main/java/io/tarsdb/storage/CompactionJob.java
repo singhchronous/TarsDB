@@ -78,13 +78,21 @@ final class CompactionJob {
     private final Storage storage;
     private final String directory;
     private final int blockBytes;
+    private final int bloomBitsPerKey;
     private final long targetFileBytes;
     private final PlantedBugs bugs;
 
-    CompactionJob(Storage storage, String directory, int blockBytes, long targetFileBytes, PlantedBugs bugs) {
+    CompactionJob(
+            Storage storage,
+            String directory,
+            int blockBytes,
+            int bloomBitsPerKey,
+            long targetFileBytes,
+            PlantedBugs bugs) {
         this.storage = storage;
         this.directory = directory;
         this.blockBytes = blockBytes;
+        this.bloomBitsPerKey = bloomBitsPerKey;
         this.targetFileBytes = targetFileBytes;
         this.bugs = bugs;
     }
@@ -141,7 +149,7 @@ final class CompactionJob {
                 if (builder == null) {
                     WritableFile file = storage.create(directory + "/" + FileNames.table(nextNumber));
                     open.add(file);
-                    builder = new TableBuilder(file, blockBytes);
+                    builder = new TableBuilder(file, blockBytes, bloomBitsPerKey);
                 }
                 builder.add(key, merged.value());
             }

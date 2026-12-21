@@ -510,7 +510,10 @@ class RaftCoreTest {
         long appends = cluster.sent.stream()
                 .filter(m -> m instanceof AppendEntries ae && ae.leaderId() == leader.id())
                 .count();
-        assertEquals(4, appends, "four heartbeat rounds, each reaching only the follower not getting a snapshot");
+        // Four heartbeat rounds reach the follower not getting a snapshot, plus one to the lagging follower: the
+        // leader had moved its next index past the entries lost while it was cut off (pipelining, ADR 0057),
+        // so it learns the follower needs a snapshot only from that heartbeat's rejection.
+        assertEquals(5, appends, "four heartbeat rounds to the other follower, one probe to the lagging one");
 
         // The node sends the files; here, one chunk that is also the last.
         RaftCore follower = cluster.cores.get(lagging);

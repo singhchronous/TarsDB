@@ -1,10 +1,15 @@
 package io.tarsdb.node;
 
+import static io.tarsdb.common.metrics.PrometheusText.Type.COUNTER;
+import static io.tarsdb.common.metrics.PrometheusText.Type.GAUGE;
+import static io.tarsdb.common.metrics.PrometheusText.Type.HISTOGRAM;
+
 import io.tarsdb.common.ByteReader;
 import io.tarsdb.common.Bytes;
 import io.tarsdb.common.DecodeException;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.common.metrics.PrometheusText;
 import io.tarsdb.common.protocol.ClientCodec;
 import io.tarsdb.common.protocol.ClientRequest;
 import io.tarsdb.common.protocol.ReadMode;
@@ -33,9 +38,12 @@ import io.tarsdb.storage.WriteStall;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.SortedMap;
 import java.util.TreeMap;
 
 /**
@@ -171,7 +179,15 @@ public final class RaftNode implements DurableLog.Listener {
     /** A client write in the log, waiting to be applied; {@code term} tells it from an entry replacing it. */
     private record PendingWrite(Network.Endpoint client, long requestId, long term) {}
 
-    private record PendingRead(Network.Endpoint client, long requestId, Bytes key) {}
+    private record PendingRead(Network.Endpoint client, long requestId, Bytes key, ReadMode mode, long since) {}
+
+    /** A client request not yet answered, for its latency (design 16.2). */
+    private record Asked(Network.Endpoint client, long requestId) {}
+
+    private record Started(String op, long atNanos) {}
+
+    /** Requests timed but not yet answered; at most this many, the oldest forgotten first. */
+    private static final int MAX_TIMED = 100_000;
 
     /** A received, verified snapshot waiting for the engine to finish its background work (design 10.5). */
     private record PendingInstall(int leader, long index, long term, long bytes) {}
@@ -189,6 +205,8 @@ public final class RaftNode implements DurableLog.Listener {
     private final TreeMap<Long, HardState> unsyncedHardStates = new TreeMap<>(); // by ticket
     private final TreeMap<Long, Long> unsyncedEntries = new TreeMap<>(); // ticket -> log length then on disk
     private final TreeMap<Long, PendingWrite> pendingWrites = new TreeMap<>(); // by log index
+    private final NodeMetrics metrics = new NodeMetrics();
+    private final LinkedHashMap<Asked, Started> started = new LinkedHashMap<>(); // oldest first
     private final TreeMap<Long, PendingRead> pendingReads = new TreeMap<>(); // by read id
     private long nextReadId = 1;
     private HardState durableHardState;
@@ -283,6 +301,7 @@ public final class RaftNode implements DurableLog.Listener {
         RaftCore core =
                 new RaftCore(id, members, options.raft(), recovered, stateMachine.appliedIndex(), env.random(), bugs);
         RaftNode node = new RaftNode(env, options, core, log, engine, stateMachine, recovered.hardState(), bugs);
+        log.measureFlushesWith(env.clock());
         node.highestEntryAppended = highestEntry;
         log.setListener(node);
         node.listenToEngine();
@@ -380,6 +399,12 @@ public final class RaftNode implements DurableLog.Listener {
     // ---- Clients (design 5.8, 5.9, 9) ----
 
     private void onClientRequest(Network.Endpoint client, ClientRequest request) {
+        started.put(
+                new Asked(client, request.requestId()),
+                new Started(opName(request), env.clock().nanoTime()));
+        if (started.size() > MAX_TIMED) {
+            started.pollFirstEntry(); // a client that went away leaves its request unanswered
+        }
         if (request instanceof ClientRequest.Get get && get.mode() == ReadMode.STALE) {
             // design 9.4: any node answers from its own data; the client accepted that it may be old
             if (get.key().length() > ClientRequest.MAX_KEY_BYTES) {
@@ -406,13 +431,44 @@ public final class RaftNode implements DurableLog.Listener {
                 return;
             }
             long readId = nextReadId++;
-            pendingReads.put(readId, new PendingRead(client, get.requestId(), get.key()));
+            pendingReads.put(
+                    readId,
+                    new PendingRead(
+                            client,
+                            get.requestId(),
+                            get.key(),
+                            mode,
+                            env.clock().nanoTime()));
             step(new Input.ReadRequest(readId, mode, env.clock().nanoTime()));
             return;
         }
         // design 5.8, step 3: the entry goes at the end of the leader's log, in its term
         pendingWrites.put(core.lastIndex() + 1, new PendingWrite(client, request.requestId(), core.term()));
         step(new Input.Propose(Command.encode(Command.of(request))));
+    }
+
+    private static String opName(ClientRequest request) {
+        return switch (request) {
+            case ClientRequest.Register _ -> "register";
+            case ClientRequest.Get _ -> "get";
+            case ClientRequest.Put _ -> "put";
+            case ClientRequest.Delete _ -> "delete";
+            case ClientRequest.CompareAndSet _ -> "cas";
+        };
+    }
+
+    /** {@code NotLeader} becomes {@code not_leader}: the result's name as a metric label. */
+    private static String resultName(Result result) {
+        String name = result.getClass().getSimpleName();
+        StringBuilder snake = new StringBuilder(name.length() + 4);
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (Character.isUpperCase(c) && i > 0) {
+                snake.append('_');
+            }
+            snake.append(Character.toLowerCase(c));
+        }
+        return snake.toString();
     }
 
     /** Limits (design 9.5) and back-pressure (design 6.11, 8.10). */
@@ -445,6 +501,10 @@ public final class RaftNode implements DurableLog.Listener {
     }
 
     private void reply(Network.Endpoint client, long requestId, Result result) {
+        Started asked = started.remove(new Asked(client, requestId));
+        if (asked != null) {
+            metrics.answered(asked.op(), resultName(result), env.clock().nanoTime() - asked.atNanos());
+        }
         env.network().send(client, ClientCodec.encode(new ClientRequest.Reply(requestId, result)));
     }
 
@@ -472,7 +532,15 @@ public final class RaftNode implements DurableLog.Listener {
         if (failure.isPresent()) {
             return;
         }
+        Role roleBefore = core.role();
+        Optional<Integer> leaderBefore = core.leaderId();
         core.step(input);
+        if (core.role() == Role.CANDIDATE && roleBefore != Role.CANDIDATE) {
+            metrics.electionsStarted++;
+        }
+        if (core.leaderId().isPresent() && !core.leaderId().equals(leaderBefore)) {
+            metrics.leaderChanges++;
+        }
         carryOut(core.takeReady());
         releaseClientsIfNotLeader();
         afterEvent();
@@ -503,6 +571,9 @@ public final class RaftNode implements DurableLog.Listener {
             for (ReadGrant grant : ready.readsReady()) {
                 PendingRead read = pendingReads.remove(grant.readId());
                 if (read != null) {
+                    metrics.readWaited(
+                            read.mode().name().toLowerCase(Locale.ROOT),
+                            env.clock().nanoTime() - read.since());
                     // design 9.3, step 6: everything up to the read index is applied; read now
                     answerRead(read.client(), read.requestId(), read.key());
                 }
@@ -698,6 +769,7 @@ public final class RaftNode implements DurableLog.Listener {
         if (failure.isPresent()) {
             return;
         }
+        started.clear();
         failure = Optional.of(error);
         tickTimer.cancel();
         waiting.clear();
@@ -1069,6 +1141,123 @@ public final class RaftNode implements DurableLog.Listener {
     /** The storage engine's counters. */
     public LsmEngine.Stats engineStats() {
         return engine.stats();
+    }
+
+    /**
+     * Writes this node's metrics: Raft, log, engine and requests (design 16.2, ADR 0055). Call on the event
+     * loop, where everything it reads is changed, so the page is one consistent moment.
+     */
+    public void writeMetrics(PrometheusText out) {
+        // Raft
+        out.single("tars_raft_term", GAUGE, "The current Raft term.", core.term());
+        out.family("tars_raft_role", GAUGE, "1 for the role this node has now, 0 for the others.");
+        for (Role r : Role.values()) {
+            out.sample(
+                    "tars_raft_role", r == core.role() ? 1 : 0, "role", r.name().toLowerCase(Locale.ROOT));
+        }
+        out.single("tars_raft_commit_index", GAUGE, "Highest log index known committed.", core.commitIndex());
+        out.single("tars_raft_applied_index", GAUGE, "Highest log index applied to the engine.", appliedIndex());
+        out.single("tars_raft_last_index", GAUGE, "Last index in this node's log.", core.lastIndex());
+        out.single("tars_raft_snapshot_index", GAUGE, "Index of the latest snapshot mark.", snapshotIndex());
+        out.single(
+                "tars_raft_elections_started_total",
+                COUNTER,
+                "Times this node became a candidate.",
+                metrics.electionsStarted);
+        out.single(
+                "tars_raft_leader_changes_total",
+                COUNTER,
+                "Times this node learned of a new leader.",
+                metrics.leaderChanges);
+        SortedMap<Integer, Long> matched = core.matchIndexes();
+        if (!matched.isEmpty()) {
+            out.family("tars_raft_follower_match_index", GAUGE, "While leader: each follower's match index.");
+            matched.forEach((peer, match) -> out.sample("tars_raft_follower_match_index", match, "peer", "" + peer));
+            out.family("tars_raft_follower_lag", GAUGE, "While leader: entries each follower is behind.");
+            matched.forEach((peer, match) ->
+                    out.sample("tars_raft_follower_lag", Math.max(0, core.lastIndex() - match), "peer", "" + peer));
+        }
+        Counters c = counters();
+        out.single("tars_snapshot_installs_total", COUNTER, "Snapshots installed.", c.installs());
+        out.single("tars_snapshot_sent_total", COUNTER, "Snapshot transfers a follower confirmed.", c.snapshotsSent());
+        out.single("tars_snapshot_checkpoints_total", COUNTER, "Checkpoints taken.", c.checkpoints());
+        // Log (design 7)
+        out.single("tars_log_records_total", COUNTER, "Records appended to the Raft log.", log.recordsAppended());
+        out.single("tars_log_bytes_total", COUNTER, "Bytes appended to the Raft log.", log.bytesAppended());
+        out.single("tars_log_flushes_total", COUNTER, "Group-commit flushes finished.", log.flushes());
+        out.family("tars_log_flush_seconds", HISTOGRAM, "Time of one flush: write, fsync and hand-offs.");
+        out.histogram("tars_log_flush_seconds", log.flushNanos(), 9);
+        out.family("tars_log_records_per_flush", HISTOGRAM, "Records one flush made durable (group commit).");
+        out.histogram("tars_log_records_per_flush", log.recordsPerFlush(), 0);
+        out.single("tars_log_segments", GAUGE, "Raft log segment files on disk.", log.segments());
+        // Engine (design 6)
+        LsmEngine.Stats e = engine.stats();
+        out.single(
+                "tars_engine_memtable_bytes",
+                GAUGE,
+                "Bytes in the active and frozen memtables.",
+                engine.memtableBytes());
+        List<Integer> files = engine.filesPerLevel();
+        List<Long> bytes = engine.bytesPerLevel();
+        out.family("tars_engine_level_files", GAUGE, "SSTables in each level.");
+        for (int level = 0; level < files.size(); level++) {
+            out.sample("tars_engine_level_files", files.get(level), "level", "" + level);
+        }
+        out.family("tars_engine_level_bytes", GAUGE, "Bytes of SSTables in each level.");
+        for (int level = 0; level < bytes.size(); level++) {
+            out.sample("tars_engine_level_bytes", bytes.get(level), "level", "" + level);
+        }
+        out.single("tars_engine_flushes_total", COUNTER, "Memtables flushed to SSTables.", e.flushes());
+        out.single("tars_engine_compactions_total", COUNTER, "Compactions finished.", e.compactions());
+        out.single(
+                "tars_engine_user_bytes_total",
+                COUNTER,
+                "Bytes of keys and values written by users.",
+                e.userBytesWritten());
+        out.single("tars_engine_flush_bytes_total", COUNTER, "Bytes written by flushes.", e.flushBytesWritten());
+        out.single(
+                "tars_engine_compaction_read_bytes_total",
+                COUNTER,
+                "Bytes read by compaction.",
+                e.compactionBytesRead());
+        out.single(
+                "tars_engine_compaction_written_bytes_total",
+                COUNTER,
+                "Bytes written by compaction.",
+                e.compactionBytesWritten());
+        out.family("tars_engine_write_stall", GAUGE, "1 for the engine's write-stall state now (design 6.11).");
+        for (WriteStall w : WriteStall.values()) {
+            out.sample(
+                    "tars_engine_write_stall",
+                    w == engine.writeStall() ? 1 : 0,
+                    "state",
+                    w.name().toLowerCase(Locale.ROOT));
+        }
+        out.single("tars_engine_point_reads_total", COUNTER, "Point reads served.", e.pointReads());
+        out.single("tars_engine_files_checked_total", COUNTER, "SSTables consulted by point reads.", e.filesChecked());
+        out.single(
+                "tars_engine_filter_negatives_total",
+                COUNTER,
+                "SSTables a bloom filter ruled out without a block read.",
+                e.filterNegatives());
+        out.single(
+                "tars_engine_block_cache_hits_total", COUNTER, "Data blocks found in the cache.", e.blockCacheHits());
+        out.single(
+                "tars_engine_block_cache_misses_total", COUNTER, "Data blocks read from disk.", e.blockCacheMisses());
+        // Requests (design 9)
+        out.family("tars_requests_total", COUNTER, "Client requests answered, by operation and result.");
+        metrics.answers.forEach((op, results) ->
+                results.forEach((result, n) -> out.sample("tars_requests_total", n, "op", op, "result", result)));
+        out.family("tars_request_seconds", HISTOGRAM, "Time from a request's arrival to its answer.");
+        metrics.requestNanos.forEach((op, h) -> out.histogram("tars_request_seconds", h, 9, "op", op));
+        out.family("tars_read_wait_seconds", HISTOGRAM, "Time a read waited for the leader's check, by mode.");
+        metrics.readWaitNanos.forEach((mode, h) -> out.histogram("tars_read_wait_seconds", h, 9, "mode", mode));
+        out.single(
+                "tars_duplicates_suppressed_total",
+                COUNTER,
+                "Retried writes answered without applying again.",
+                stateMachine.duplicatesSuppressed());
+        out.single("tars_sessions", GAUGE, "Client sessions held.", stateMachine.activeSessions());
     }
 
     /** How often rare snapshot paths ran (design 14.5). */

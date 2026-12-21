@@ -99,7 +99,7 @@ public final class Server implements AutoCloseable {
         // design 11.4, step 6: listen only once the node can take what arrives
         try {
             network.start();
-            this.status = new StatusEndpoint(config.metricsPort(), loop, node);
+            this.status = new StatusEndpoint(config.metricsPort(), loop, node, network);
         } catch (IOException | RuntimeException e) {
             // a port in use: close the recovered node's log and engine (and their locks), then the rest
             network.close();

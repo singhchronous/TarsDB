@@ -84,6 +84,8 @@ public final class LsmEngine implements KvEngine {
      * @param manifestBytes size past which the next job starts a new manifest (ADR 0028)
      * @param compaction levels, compaction triggers and back-pressure thresholds (design 6.7, 6.11)
      * @param writeAheadLog false under Raft: no engine log; writes are durable once flushed (design 6.4)
+     * @param bloomBitsPerKey bits of bloom filter per key in new SSTables, 10 by default (design 4.5, 6.5;
+     *     tuned in ADR 0057); files already written keep theirs
      */
     public record Options(
             String directory,
@@ -94,9 +96,13 @@ public final class LsmEngine implements KvEngine {
             int tableCacheFiles,
             long manifestBytes,
             CompactionOptions compaction,
-            boolean writeAheadLog) {
+            boolean writeAheadLog,
+            int bloomBitsPerKey) {
 
         public Options {
+            if (bloomBitsPerKey < 1 || bloomBitsPerKey > 40) {
+                throw new IllegalArgumentException("bloom bits per key " + bloomBitsPerKey + " is outside 1 to 40");
+            }
             if (directory.isEmpty() || directory.startsWith("/")) {
                 throw new IllegalArgumentException("the engine directory is a sub-directory of the data directory");
             }
@@ -107,6 +113,45 @@ public final class LsmEngine implements KvEngine {
                     || manifestBytes < 1) {
                 throw new IllegalArgumentException("impossible engine options");
             }
+        }
+
+        /** Options with the default 10 bits of bloom filter per key (design 4.5). */
+        public Options(
+                String directory,
+                long logSegmentBytes,
+                long memtableBytes,
+                int blockBytes,
+                long blockCacheBytes,
+                int tableCacheFiles,
+                long manifestBytes,
+                CompactionOptions compaction,
+                boolean writeAheadLog) {
+            this(
+                    directory,
+                    logSegmentBytes,
+                    memtableBytes,
+                    blockBytes,
+                    blockCacheBytes,
+                    tableCacheFiles,
+                    manifestBytes,
+                    compaction,
+                    writeAheadLog,
+                    BloomFilter.DEFAULT_BITS_PER_KEY);
+        }
+
+        /** The same options with {@code bits} of bloom filter per key in new files. */
+        public Options withBloomBitsPerKey(int bits) {
+            return new Options(
+                    directory,
+                    logSegmentBytes,
+                    memtableBytes,
+                    blockBytes,
+                    blockCacheBytes,
+                    tableCacheFiles,
+                    manifestBytes,
+                    compaction,
+                    writeAheadLog,
+                    bits);
         }
 
         /** Production defaults (design 6.3, 6.5, 6.6, 6.7; ADR 0028). */
@@ -134,7 +179,8 @@ public final class LsmEngine implements KvEngine {
                     tableCacheFiles,
                     manifestBytes,
                     compaction,
-                    false);
+                    false,
+                    bloomBitsPerKey);
         }
     }
 
@@ -158,6 +204,8 @@ public final class LsmEngine implements KvEngine {
      *     their data) was consulted
      * @param blockCacheHits data blocks found in the block cache, for reads and scans
      * @param blockCacheMisses data blocks read from disk, for reads and scans
+     * @param filterNegatives files checked for a point read whose bloom filter ruled the key out; divided by
+     *     {@code filesChecked}, the filter's useful rate (design 16.2)
      */
     public record Stats(
             long flushes,
@@ -174,7 +222,8 @@ public final class LsmEngine implements KvEngine {
             long pointReads,
             long filesChecked,
             long blockCacheHits,
-            long blockCacheMisses) {}
+            long blockCacheMisses,
+            long filterNegatives) {}
 
     private static final Listener NO_LISTENER = new Listener() {
         @Override
@@ -251,6 +300,7 @@ public final class LsmEngine implements KvEngine {
     private long filesDeleted;
     private long pointReads;
     private long filesChecked;
+    private long filterNegatives;
 
     private LsmEngine(
             Storage storage,
@@ -271,11 +321,13 @@ public final class LsmEngine implements KvEngine {
         this.lastSequence = recovered.lastSequence();
         this.durableSequence = recovered.lastSequence(); // what recovery found is on disk
         this.openNotes = List.copyOf(recovered.notes());
-        this.flushJob = new FlushJob(storage, options.directory(), options.blockBytes(), bugs);
+        this.flushJob =
+                new FlushJob(storage, options.directory(), options.blockBytes(), options.bloomBitsPerKey(), bugs);
         this.compactionJob = new CompactionJob(
                 storage,
                 options.directory(),
                 options.blockBytes(),
+                options.bloomBitsPerKey(),
                 options.compaction().targetFileBytes(),
                 bugs);
         this.picker = new CompactionPicker(options.compaction());
@@ -739,6 +791,12 @@ public final class LsmEngine implements KvEngine {
         };
     }
 
+    private void countFilterNegative(Lookup found) {
+        if (found instanceof Lookup.Missing missing && missing.byFilter()) {
+            filterNegatives++;
+        }
+    }
+
     /** design 6.6: newest layer first; the first that knows the key decides. */
     private Lookup lookup(Bytes key) throws IOException {
         Lookup found = active.get(key);
@@ -755,6 +813,7 @@ public final class LsmEngine implements KvEngine {
             if (Version.covers(file, key)) {
                 filesChecked++;
                 found = tables.get(file).get(key);
+                countFilterNegative(found);
                 if (!(found instanceof Lookup.Missing)) {
                     return found;
                 }
@@ -765,6 +824,7 @@ public final class LsmEngine implements KvEngine {
             if (file.isPresent()) {
                 filesChecked++;
                 found = tables.get(file.get()).get(key);
+                countFilterNegative(found);
                 if (!(found instanceof Lookup.Missing)) {
                     return found;
                 }
@@ -837,7 +897,8 @@ public final class LsmEngine implements KvEngine {
                 pointReads,
                 filesChecked,
                 tables.blockCache().hits(),
-                tables.blockCache().misses());
+                tables.blockCache().misses(),
+                filterNegatives);
     }
 
     /** True while a log flush, a flush, a compaction or a file deletion runs in the background. */
@@ -862,6 +923,15 @@ public final class LsmEngine implements KvEngine {
                 || replaced.values().stream()
                         .anyMatch(file -> scans.values().stream()
                                 .noneMatch(scan -> scan.version().allFiles().contains(file)));
+    }
+
+    /** Bytes held by the active and the frozen memtables. */
+    public long memtableBytes() {
+        long bytes = active.approximateBytes();
+        for (Frozen f : frozen) {
+            bytes += f.memtable().approximateBytes();
+        }
+        return bytes;
     }
 
     /** Number of live SSTables in each level, from level 0 down. */

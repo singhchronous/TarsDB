@@ -246,7 +246,8 @@ final class TarsStore implements Store {
                 stats.logBytesWritten() + stats.flushBytesWritten() + stats.compactionBytesWritten(),
                 stats.pointReads(),
                 stats.filesChecked(),
-                stats.blockCacheHits() + stats.blockCacheMisses());
+                stats.blockCacheHits() + stats.blockCacheMisses(),
+                stats.filterNegatives());
     }
 
     @Override

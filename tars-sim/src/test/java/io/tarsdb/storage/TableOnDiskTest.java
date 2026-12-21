@@ -1,6 +1,7 @@
 package io.tarsdb.storage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
@@ -105,7 +106,8 @@ class TableOnDiskTest {
         for (String absent : List.of("d", "aaaaaa", "ab0", "")) {
             Bytes key = Bytes.ofUtf8(absent);
             if (!newest(entries).containsKey(key)) {
-                assertEquals(new Lookup.Missing(), table.get(key));
+                // Absent, whether the bloom filter or the index found that out (ADR 0055).
+                assertInstanceOf(Lookup.Missing.class, table.get(key));
             }
         }
         assertEquals(entries.size(), table.properties().entries());

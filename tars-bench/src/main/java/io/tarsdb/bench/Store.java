@@ -25,8 +25,16 @@ interface Store extends AutoCloseable {
      * @param pointReads point reads served
      * @param filesChecked SSTables consulted by point reads; negative if the engine does not say
      * @param blocksRead data blocks fetched by point reads and scans; negative if the engine does not say
+     * @param filterNegatives files a bloom filter ruled out, so no block was read; negative if the engine does
+     *     not say
      */
-    record Counters(long userBytes, long diskBytesWritten, long pointReads, long filesChecked, long blocksRead) {}
+    record Counters(
+            long userBytes,
+            long diskBytesWritten,
+            long pointReads,
+            long filesChecked,
+            long blocksRead,
+            long filterNegatives) {}
 
     String name();
 

@@ -17,6 +17,17 @@ public sealed interface Lookup {
     /** The newest version here is a delete. */
     record Tombstone() implements Lookup {}
 
-    /** No version of the key here. */
-    record Missing() implements Lookup {}
+    /**
+     * No version of the key here. {@code byFilter} says the SSTable's bloom filter alone ruled it out, without
+     * reading a block: counted for the filter's useful rate (design 16.2).
+     */
+    record Missing(boolean byFilter) implements Lookup {
+
+        /** Ruled out by the bloom filter. */
+        public static final Missing FILTERED = new Missing(true);
+
+        public Missing() {
+            this(false);
+        }
+    }
 }

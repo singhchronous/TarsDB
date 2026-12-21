@@ -9,6 +9,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 
 /**
@@ -24,6 +25,10 @@ final class Dialer {
 
     /** Backoff between attempts: from 50 ms, doubling, up to 1 s, each with up to 50% random extra. */
     private static final long FIRST_BACKOFF_MILLIS = 50;
+
+    private final AtomicLong sent = new AtomicLong();
+    private final AtomicLong sentBytes = new AtomicLong();
+    private final AtomicLong connects = new AtomicLong();
 
     private static final long MAX_BACKOFF_MILLIS = 1_000;
     private static final int CONNECT_TIMEOUT_MILLIS = 1_000;
@@ -73,6 +78,26 @@ final class Dialer {
         return outbox.dropped();
     }
 
+    /** Frames written to a connection (design 16.2). */
+    long sent() {
+        return sent.get();
+    }
+
+    /** Bytes of frames written to a connection. */
+    long sentBytes() {
+        return sentBytes.get();
+    }
+
+    /** Connections made, the first included: more than one means reconnects. */
+    long connects() {
+        return connects.get();
+    }
+
+    /** Frames waiting in the outbox now. */
+    int queued() {
+        return outbox.size();
+    }
+
     private void run() {
         long backoff = FIRST_BACKOFF_MILLIS;
         while (!closed) {
@@ -91,13 +116,17 @@ final class Dialer {
                 out.write(handshake);
                 out.flush();
                 events.accept(name + ": connected to " + where());
+                connects.incrementAndGet();
                 backoff = FIRST_BACKOFF_MILLIS;
                 if (onMessage != null) {
                     InputStream in = new BufferedInputStream(s.getInputStream(), BUFFER_BYTES);
                     Thread.ofVirtual().name(name + "-reader").start(() -> read(s, in));
                 }
                 while (true) {
-                    out.write(outbox.take());
+                    byte[] frame = outbox.take();
+                    out.write(frame);
+                    sent.incrementAndGet();
+                    sentBytes.addAndGet(frame.length);
                     if (outbox.isEmpty()) {
                         out.flush(); // one flush per burst, not per frame
                     }

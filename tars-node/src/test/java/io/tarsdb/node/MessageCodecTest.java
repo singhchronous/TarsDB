@@ -45,6 +45,11 @@ class MessageCodecTest {
     }
 
     @Property
+    void theSizeIsCountedExactly(@ForAll("messages") Message message) {
+        assertEquals(MessageCodec.encodedSize(message), MessageCodec.encode(message).length);
+    }
+
+    @Property
     void everyTruncationIsRejected(@ForAll("messages") Message message) {
         byte[] bytes = MessageCodec.encode(message);
         for (int length = 0; length < bytes.length; length++) {

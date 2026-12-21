@@ -41,7 +41,8 @@ java -jar tars-server/target/tars.jar status                      # each node's 
 java -jar tars-server/target/tars.jar verify <data-dir>       # check every checksum; exit 1 on damage
 java -jar tars-server/target/tars.jar dump-sst <file.sst>     # an SSTable's properties and entries
 java -jar tars-server/target/tars.jar dump-log <dir>          # the records of every log segment
-java --enable-native-access=ALL-UNNAMED -jar tars-bench/target/tars-bench.jar --keys 1000000 --out report.md
+java --enable-native-access=ALL-UNNAMED -jar tars-bench/target/tars-bench.jar engine --keys 1000000 --out report.md
+java -jar tars-bench/target/tars-bench.jar cluster --rates 500,1000,2000   # open-loop load on a running cluster
 ```
 
 The simulator's command line (design 12.9):
@@ -226,4 +227,5 @@ checks that each rule catches a deliberate violation, so a rule that silently st
   to the design section it fills in or changes.
 - [`docs/bugs/`](docs/bugs/): a write-up of every real bug the simulator found: symptom, seed, timeline, root
   cause, fix, lesson.
+- [`docs/tuning/`](docs/tuning/): the tuning experiments, each measured before and after, with flame graphs.
 - Comments such as `// design 7.8` cite sections of the design document, which is kept outside this repository.

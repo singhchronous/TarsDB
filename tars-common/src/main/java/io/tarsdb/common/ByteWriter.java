@@ -72,7 +72,8 @@ public final class ByteWriter {
 
     /** Appends {@code value} as an unsigned varint of 1 to 10 bytes (see {@link VarInts}). */
     public ByteWriter writeVarLong(long value) {
-        ensureRoom(VarInts.MAX_LONG_BYTES);
+        // Room for this value's bytes only, so a writer sized exactly never grows (ADR 0057).
+        ensureRoom(VarInts.encodedLength(value));
         size = VarInts.put(buffer, size, value);
         return this;
     }
@@ -115,6 +116,20 @@ public final class ByteWriter {
     public ByteWriter writeLengthPrefixed(Bytes source) {
         writeVarInt(source.length());
         return writeBytes(source);
+    }
+
+    /**
+     * The bytes written, handing over the internal array without a copy when they fill it exactly, as they do
+     * when the writer was created with the exact size (ADR 0057). The writer is empty afterwards.
+     */
+    public byte[] finish() {
+        if (size != buffer.length) {
+            return toByteArray();
+        }
+        byte[] full = buffer;
+        buffer = new byte[16];
+        size = 0;
+        return full;
     }
 
     /** A copy of the bytes written so far. */

@@ -157,6 +157,32 @@ class LocalClusterTest {
     }
 
     @Test
+    void theMetricsPageCountsWhatHappened() throws Exception {
+        startAll();
+        try (RealClient client = new RealClient(clientConfig(), TarsClient.Options.defaults())) {
+            for (int i = 0; i < 5; i++) {
+                client.put(b("k" + i), b("v"));
+            }
+            client.get(b("k0"));
+        }
+        int leader = leader();
+        String page = http.send(
+                        HttpRequest.newBuilder(URI.create("http://localhost:" + statusPorts[leader] + "/metrics"))
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString())
+                .body();
+        String node = "node=\"" + leader + "\"";
+        assertTrue(page.contains("tars_raft_role{" + node + ",role=\"leader\"} 1"), page);
+        assertTrue(page.contains("tars_requests_total{" + node + ",op=\"put\",result=\"ok\"} 5"), page);
+        assertTrue(page.contains("tars_request_seconds_count{" + node + ",op=\"put\"} 5"), page);
+        assertTrue(page.contains("tars_read_wait_seconds_count{" + node + ",mode=\"read_index\"} 1"), page);
+        assertTrue(page.contains("# TYPE tars_log_flush_seconds histogram"), page);
+        assertTrue(page.contains("tars_raft_follower_lag{" + node + ",peer="), page);
+        assertTrue(page.contains("tars_net_sent_total{" + node + ",peer="), page);
+        assertTrue(page.contains("tars_jvm_memory_used_bytes{" + node + ",area=\"heap\"}"), page);
+    }
+
+    @Test
     void theStatusEndpointsAnswer() throws Exception {
         startAll();
         int leader = leader();

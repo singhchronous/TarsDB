@@ -17,7 +17,8 @@ import org.HdrHistogram.Histogram;
  * The single-node engine benchmarks of design 15.3, for TarsDB and for RocksDB as the reference.
  *
  * <pre>
- *   java -jar tars-bench.jar [--dir DIR] [--keys N] [--value BYTES] [--clients K] [--engines tars,rocks]
+ *   java -jar tars-bench.jar engine [--dir DIR] [--keys N] [--value BYTES] [--clients K] [--engines tars,rocks] [--bloom-bits N]
+ *                            [--memtable BYTES]
  *                            [--out FILE]
  * </pre>
  *
@@ -30,7 +31,8 @@ import org.HdrHistogram.Histogram;
  * engine serves requests, not what a stream of users at a fixed rate would see; the open-loop load generator
  * of design 15.2 comes with the cluster benchmarks (ADR 0035).
  *
- * <p>Numbers from macOS are stamped "not a result": its fsync does not wait for the disk (ADR 0035).
+ * <p>Numbers from anywhere but Linux are stamped "not a result" (ADR 0035, ADR 0056): the published numbers
+ * come from the platform the system is meant for, and macOS flushes to disk differently.
  */
 public final class EngineBench {
 
@@ -39,9 +41,20 @@ public final class EngineBench {
     private final int valueBytes;
     private final int clients;
     private final List<String> engines;
+    private final int bloomBits;
+    private final long memtableBytes;
     private final List<String> lines = new ArrayList<>();
 
-    private EngineBench(Path root, long keys, int valueBytes, int clients, List<String> engines) {
+    private EngineBench(
+            Path root,
+            long keys,
+            int valueBytes,
+            int clients,
+            List<String> engines,
+            int bloomBits,
+            long memtableBytes) {
+        this.bloomBits = bloomBits;
+        this.memtableBytes = memtableBytes;
         this.root = root;
         this.keys = keys;
         this.valueBytes = valueBytes;
@@ -56,6 +69,8 @@ public final class EngineBench {
         int clients = 16;
         List<String> engines = List.of("tars", "rocks");
         Path out = null;
+        int bloomBits = 10;
+        long memtableBytes = LsmEngine.Options.defaults().memtableBytes();
         for (int i = 0; i < args.length; i++) {
             String flag = args[i];
             if (i + 1 >= args.length) {
@@ -69,13 +84,15 @@ public final class EngineBench {
                 case "--clients" -> clients = Integer.parseInt(arg);
                 case "--engines" -> engines = List.of(arg.split(","));
                 case "--out" -> out = Path.of(arg);
+                case "--bloom-bits" -> bloomBits = Integer.parseInt(arg);
+                case "--memtable" -> memtableBytes = Long.parseLong(arg);
                 default -> usage("unknown flag " + flag);
             }
         }
         if (dir == null) {
             dir = Files.createTempDirectory("tars-bench");
         }
-        EngineBench bench = new EngineBench(dir, keys, value, clients, engines);
+        EngineBench bench = new EngineBench(dir, keys, value, clients, engines, bloomBits, memtableBytes);
         bench.method(String.join(" ", args));
         for (String engine : engines) {
             bench.runEngine(engine);
@@ -88,8 +105,8 @@ public final class EngineBench {
 
     private static void usage(String problem) {
         System.err.println(problem);
-        System.err.println("usage: java -jar tars-bench.jar [--dir DIR] [--keys N] [--value BYTES] [--clients K]"
-                + " [--engines tars,rocks] [--out FILE]");
+        System.err.println("usage: java -jar tars-bench.jar engine [--dir DIR] [--keys N] [--value BYTES] [--clients K]"
+                + " [--engines tars,rocks] [--bloom-bits N] [--memtable BYTES] [--out FILE]");
         System.exit(2);
     }
 
@@ -106,8 +123,8 @@ public final class EngineBench {
         print("# TarsDB engine benchmarks");
         print("");
         if (!linux) {
-            print("**" + System.getProperty("os.name") + ": not a result.** Its fsync does not wait for the disk, so"
-                    + " these numbers only show that the harness runs. Publish numbers from native Linux only.");
+            print("**" + System.getProperty("os.name") + ": not a result.** It flushes to disk differently from Linux,"
+                    + " so these numbers only show that the harness runs. Publish numbers from native Linux only.");
             print("");
         }
         print("- date: " + LocalDate.now());
@@ -116,21 +133,33 @@ public final class EngineBench {
                 + System.getProperty("java.vm.vendor") + ")");
         print("- JVM flags: "
                 + String.join(" ", ManagementFactory.getRuntimeMXBean().getInputArguments()));
-        print("- command: java -jar tars-bench.jar " + arguments);
+        print("- command: java -jar tars-bench.jar engine " + arguments);
         print("- data directory: " + root.toAbsolutePath());
         print("- keys: " + keys + " of 20 bytes; values: " + valueBytes + " random bytes; clients: " + clients
                 + ", closed loop; every write synced before it is acknowledged");
         LsmEngine.Options o = settings();
         print("- settings (both engines): memtable " + o.memtableBytes() + " B, block " + o.blockBytes()
-                + " B, block cache " + o.blockCacheBytes() + " B, bloom 10 bits/key, no compression, L0 trigger "
+                + " B, block cache " + o.blockCacheBytes() + " B, bloom " + o.bloomBitsPerKey()
+                + " bits/key, no compression, L0 trigger "
                 + o.compaction().level0Trigger() + ", L1 " + o.compaction().level1Bytes() + " B, multiplier "
                 + o.compaction().levelMultiplier() + ", target file "
                 + o.compaction().targetFileBytes() + " B");
         print("");
     }
 
-    private static LsmEngine.Options settings() {
-        return LsmEngine.Options.defaults();
+    private LsmEngine.Options settings() {
+        LsmEngine.Options d = LsmEngine.Options.defaults();
+        return new LsmEngine.Options(
+                d.directory(),
+                d.logSegmentBytes(),
+                memtableBytes,
+                d.blockBytes(),
+                d.blockCacheBytes(),
+                d.tableCacheFiles(),
+                d.manifestBytes(),
+                d.compaction(),
+                d.writeAheadLog(),
+                bloomBits);
     }
 
     private Store open(String engine, Path directory) throws Exception {
@@ -216,7 +245,17 @@ public final class EngineBench {
                         Locale.ROOT, "%.2f files", (double) (after.filesChecked() - before.filesChecked()) / readsDone);
         String blocks = String.format(
                 Locale.ROOT, "%.2f blocks", (double) (after.blocksRead() - before.blocksRead()) / readsDone);
-        row(workload.name(), phase, "read amp " + (files.isEmpty() ? blocks : files + ", " + blocks) + " per read");
+        String filter = "";
+        long checked = after.filesChecked() - before.filesChecked();
+        if (after.filterNegatives() >= 0 && checked > 0 && workload.name().equals("readmissing")) {
+            // design 4.5: every file checked for a missing key is a chance of a false "maybe"
+            long falseMaybes = checked - (after.filterNegatives() - before.filterNegatives());
+            filter = String.format(Locale.ROOT, "; filter false positives %.3f%%", 100.0 * falseMaybes / checked);
+        }
+        row(
+                workload.name(),
+                phase,
+                "read amp " + (files.isEmpty() ? blocks : files + ", " + blocks) + " per read" + filter);
     }
 
     private void phase(Store store, Workload workload, String notes) throws Exception {

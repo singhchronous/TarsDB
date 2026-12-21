@@ -62,7 +62,7 @@ final class RocksStore implements Store {
         BlockBasedTableConfig table = new BlockBasedTableConfig()
                 .setBlockSize(settings.blockBytes())
                 .setBlockCache(cache)
-                .setFilterPolicy(new BloomFilter(10)) // design 6.5: 10 bits per key
+                .setFilterPolicy(new BloomFilter(settings.bloomBitsPerKey())) // design 6.5: as TarsDB
                 .setWholeKeyFiltering(true);
         options = new Options()
                 .setCreateIfMissing(true)
@@ -176,7 +176,7 @@ final class RocksStore implements Store {
                 + statistics.getTickerCount(TickerType.COMPACT_WRITE_BYTES);
         long blocks = statistics.getTickerCount(TickerType.BLOCK_CACHE_DATA_HIT)
                 + statistics.getTickerCount(TickerType.BLOCK_CACHE_DATA_MISS);
-        return new Counters(userBytes.get(), written, pointReads.get(), -1, blocks);
+        return new Counters(userBytes.get(), written, pointReads.get(), -1, blocks, -1);
     }
 
     @Override

@@ -1,0 +1,59 @@
+# The reference system for the cluster benchmarks (design 15.4, ADR 0055): a 3-member etcd cluster on this
+# machine, fsync on (etcd's default), like the TarsDB cluster in ../compose.yaml. Run one at a time.
+#   docker compose -f deploy/etcd/compose.yaml up -d
+#   java -jar tars-bench/target/tars-bench.jar cluster --target etcd \
+#        --etcd http://localhost:2379,http://localhost:22379,http://localhost:32379
+name: tarsdb-etcd
+
+x-etcd: &etcd
+  image: gcr.io/etcd-development/etcd:v3.7.5
+  entrypoint: /usr/local/bin/etcd
+
+services:
+  etcd1:
+    <<: *etcd
+    command:
+      - --name=etcd1
+      - --data-dir=/data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://localhost:2379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd1:2380
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=tarsdb-bench
+    volumes: [etcd1:/data]
+    ports: ["127.0.0.1:2379:2379"]
+  etcd2:
+    <<: *etcd
+    command:
+      - --name=etcd2
+      - --data-dir=/data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://localhost:22379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd2:2380
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=tarsdb-bench
+    volumes: [etcd2:/data]
+    ports: ["127.0.0.1:22379:2379"]
+  etcd3:
+    <<: *etcd
+    command:
+      - --name=etcd3
+      - --data-dir=/data
+      - --listen-client-urls=http://0.0.0.0:2379
+      - --advertise-client-urls=http://localhost:32379
+      - --listen-peer-urls=http://0.0.0.0:2380
+      - --initial-advertise-peer-urls=http://etcd3:2380
+      - --initial-cluster=etcd1=http://etcd1:2380,etcd2=http://etcd2:2380,etcd3=http://etcd3:2380
+      - --initial-cluster-state=new
+      - --initial-cluster-token=tarsdb-bench
+    volumes: [etcd3:/data]
+    ports: ["127.0.0.1:32379:2379"]
+
+volumes:
+  etcd1:
+  etcd2:
+  etcd3:

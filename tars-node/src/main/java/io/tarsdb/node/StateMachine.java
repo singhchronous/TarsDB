@@ -56,6 +56,7 @@ public final class StateMachine {
     private final int maxSessions;
     private final PlantedBugs bugs;
     private final TreeMap<Long, Session> sessions = new TreeMap<>(); // by client id
+    private long duplicates; // since open, on this node
     private final TreeMap<Long, Long> leastRecentlyUsed = new TreeMap<>(); // last used index -> client id
 
     private StateMachine(KvEngine engine, int maxSessions, PlantedBugs bugs) {
@@ -102,6 +103,16 @@ public final class StateMachine {
         return hash;
     }
 
+    /** Writes recognised as repeats of one already applied, and not applied again (design 9.2, 16.2). */
+    public long duplicatesSuppressed() {
+        return duplicates;
+    }
+
+    /** Client sessions held. */
+    public int activeSessions() {
+        return sessions.size();
+    }
+
     /** A client's key's current value. */
     public Optional<Bytes> get(Bytes key) throws IOException {
         return engine.get(userKey(key));
@@ -141,11 +152,13 @@ public final class StateMachine {
         if (!bugs.isOn(PlantedBug.B9)) { // B9: no duplicate check, so a retry is applied again
             if (write.sequence() == session.lastSequence()) {
                 // design 9.2, step 4: a retry; return what the first copy produced
+                duplicates++;
                 store(write.clientId(), new Session(session.lastSequence(), index, session.result()), batch);
                 return session.result();
             }
             if (write.sequence() < session.lastSequence()) {
                 // A stale duplicate: its client has moved on and waits for no answer to it (ADR 0042).
+                duplicates++;
                 return session.result();
             }
         }

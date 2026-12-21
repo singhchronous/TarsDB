@@ -5,6 +5,8 @@ import io.tarsdb.common.Bytes;
 import io.tarsdb.common.CorruptionException;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
+import io.tarsdb.common.metrics.Histogram;
+import io.tarsdb.env.Clock;
 import io.tarsdb.env.Storage;
 import io.tarsdb.env.Storage.WritableFile;
 import io.tarsdb.env.TaskRunner;
@@ -12,6 +14,7 @@ import io.tarsdb.env.TaskRunner.Outcome;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 
 /**
@@ -96,6 +99,16 @@ public final class DurableLog {
     private boolean failed;
     private Listener listener = NO_LISTENER;
 
+    // Metrics (design 16.2, ADR 0055), kept on the event loop like everything above.
+    private long recordsAppended;
+    private long oldestKept; // the oldest segment not yet given to a drop
+    private long recordsInFlush; // records handed to the running flush
+    private long flushes;
+    private final Histogram recordsPerFlush = Histogram.counts();
+    private final Histogram flushNanos = Histogram.latency();
+    private Optional<Clock> clock = Optional.empty();
+    private long flushStartedAt;
+
     private DurableLog(
             Storage storage,
             TaskRunner background,
@@ -114,6 +127,7 @@ public final class DurableLog {
         this.segmentSize = lastSegmentSize;
         this.chain = chain;
         this.writer = new SegmentWriter(storage, options, lastSegmentId, firstSegmentId);
+        this.oldestKept = firstSegmentId;
     }
 
     /**
@@ -281,6 +295,7 @@ public final class DurableLog {
         segmentSize += frameBytes;
         bytesAppended += frameBytes;
         appended++;
+        recordsAppended++;
         flushIfIdle();
         return appended;
     }
@@ -298,6 +313,39 @@ public final class DurableLog {
     /** Bytes of segment headers and record frames appended since open: what the log adds to the disk. */
     public long bytesAppended() {
         return bytesAppended;
+    }
+
+    /**
+     * Times every flush with {@code clock} from now on, for {@link #flushNanos}. The time runs from handing the
+     * flush to a background thread until the loop hears it finished: the writes, the fsync, and the hand-offs.
+     */
+    public void measureFlushesWith(Clock clock) {
+        this.clock = Optional.of(clock);
+    }
+
+    /** Records appended since open. */
+    public long recordsAppended() {
+        return recordsAppended;
+    }
+
+    /** Flushes finished since open. */
+    public long flushes() {
+        return flushes;
+    }
+
+    /** How many records each flush made durable: 1 means no batching, more means group commit at work. */
+    public Histogram recordsPerFlush() {
+        return recordsPerFlush;
+    }
+
+    /** How long flushes took, once {@link #measureFlushesWith} was called; empty before. */
+    public Histogram flushNanos() {
+        return flushNanos;
+    }
+
+    /** Segment files on disk once the queued work is done: from the oldest kept to the newest. */
+    public long segments() {
+        return segmentId == 0 ? 0 : segmentId - oldestKept + 1;
     }
 
     /** True while a flush task is running; {@link #close} is valid only when this is false. */
@@ -344,6 +392,7 @@ public final class DurableLog {
             return; // nothing more is written; the next open drops them
         }
         steps.add(new Step.DropBefore(segment));
+        oldestKept = Math.max(oldestKept, segment);
         flushIfIdle();
     }
 
@@ -390,6 +439,8 @@ public final class DurableLog {
         steps.clear();
         long upTo = appended;
         flushing = true;
+        recordsInFlush = upTo - durable;
+        flushStartedAt = clock.map(Clock::nanoTime).orElse(0L);
         background.submit(
                 "log flush up to " + upTo,
                 () -> {
@@ -408,6 +459,13 @@ public final class DurableLog {
         }
         // On success, or with planted bug B15 (design 13.5), which ignores a failed fsync and reports the
         // records durable although Linux may already have discarded them.
+        flushes++;
+        if (recordsInFlush > 0) { // a flush can carry only a segment start or a drop
+            recordsPerFlush.record(recordsInFlush); // the group commit's batch size (design 7.6)
+        }
+        if (clock.isPresent()) {
+            flushNanos.record(clock.get().nanoTime() - flushStartedAt);
+        }
         durable = upTo;
         listener.onDurable(upTo);
         flushIfIdle();

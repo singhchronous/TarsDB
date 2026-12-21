@@ -4,6 +4,7 @@ import io.tarsdb.common.ByteReader;
 import io.tarsdb.common.ByteWriter;
 import io.tarsdb.common.Bytes;
 import io.tarsdb.common.DecodeException;
+import io.tarsdb.common.VarInts;
 import io.tarsdb.raft.Entry;
 import io.tarsdb.raft.Message;
 import io.tarsdb.raft.Message.AppendEntries;
@@ -34,8 +35,55 @@ public final class MessageCodec {
 
     private MessageCodec() {}
 
+    /** The exact length of {@link #encode}'s result: the same fields, counted instead of written. */
+    static int encodedSize(Message message) {
+        return switch (message) {
+            case RequestVote m -> 1 + v(m.term()) + v(m.candidateId()) + v(m.lastLogIndex()) + v(m.lastLogTerm()) + 1;
+            case RequestVoteReply m -> 1 + v(m.term()) + 1 + 1;
+            case AppendEntries m -> {
+                int size = 1 + v(m.term()) + v(m.leaderId()) + v(m.prevLogIndex()) + v(m.prevLogTerm());
+                size += v(m.entries().size());
+                for (Entry entry : m.entries()) {
+                    size += v(entry.term())
+                            + v(entry.index())
+                            + prefixed(entry.command().length());
+                }
+                yield size + v(m.leaderCommit()) + v(m.readContext());
+            }
+            case AppendEntriesReply m ->
+                1
+                        + v(m.term())
+                        + 1
+                        + v(m.matchIndex())
+                        + v(m.conflictIndex())
+                        + v(m.conflictTerm())
+                        + v(m.readContext());
+            case InstallSnapshot m ->
+                1
+                        + v(m.term())
+                        + v(m.leaderId())
+                        + v(m.lastIncludedIndex())
+                        + v(m.lastIncludedTerm())
+                        + prefixed(Bytes.ofUtf8(m.file()).length())
+                        + v(m.offset())
+                        + prefixed(m.data().length())
+                        + 1;
+            case InstallSnapshotReply m -> 1 + v(m.term()) + v(m.lastIncludedIndex()) + v(m.bytesStored()) + 1;
+        };
+    }
+
+    private static int v(long value) {
+        return VarInts.encodedLength(value);
+    }
+
+    private static int prefixed(int length) {
+        return v(length) + length;
+    }
+
     public static byte[] encode(Message message) {
-        ByteWriter out = new ByteWriter(32);
+        // Sized exactly, so the array written is the array returned: one allocation and no copy for a batch
+        // of entries, where a writer that starts small and doubles copied it several times (ADR 0057).
+        ByteWriter out = new ByteWriter(encodedSize(message));
         switch (message) {
             case RequestVote m -> {
                 out.writeByte(REQUEST_VOTE);
@@ -77,7 +125,7 @@ public final class MessageCodec {
                 out.writeByte(m.done() ? 1 : 0);
             }
         }
-        return out.toByteArray();
+        return out.finish();
     }
 
     /**

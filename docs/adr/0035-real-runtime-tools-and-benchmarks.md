@@ -6,7 +6,7 @@
 
 ## Context
 
-Milestone 3 ends when "the first benchmark page" is published (design 17.1), but the real runtime is milestone 8, and the machine used so far is a Mac. On macOS, Java's `force` does not wait for the disk to store the data, so fsync-bound numbers there are not real results.
+Milestone 3 ends when "the first benchmark page" is published (design 17.1), but the real runtime is milestone 8, and the machine used so far is a Mac. On macOS, Java's `force` does not wait for the disk to store the data, so fsync-bound numbers there are not real results. (ADR 0056 measured this later and found the opposite: native macOS flushes; Docker Desktop's VM does not. The rule that results come from Linux stands.)
 
 ## Decision
 

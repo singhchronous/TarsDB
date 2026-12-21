@@ -26,12 +26,12 @@ import java.util.List;
  * Instead one 64-bit hash is split into two 32-bit halves {@code h1} and {@code h2}, and probe {@code i} uses
  * {@code h1 + i * h2}. This is proven to give the same false-positive rate.
  *
- * <p><b>On disk:</b> the {@code m / 8} bytes of the bit array, then one byte holding {@code k}.
+ * <p><b>On disk:</b> the {@code m / 8} bytes of the bit array, then one byte holding {@code k}. Because
+ * {@code k} is stored, files built with different bits per key can be read side by side (ADR 0057).
  */
 final class BloomFilter {
 
-    static final int BITS_PER_KEY = 10;
-    static final int PROBES = 7;
+    static final int DEFAULT_BITS_PER_KEY = 10;
 
     /** Smallest filter, so a file with very few keys still gets a useful rate. */
     private static final int MIN_BITS = 64;
@@ -46,17 +46,28 @@ final class BloomFilter {
         this.probes = bits[bits.length - 1] & 0xFF;
     }
 
-    /** Builds a filter holding every key in {@code keyHashes}, each from {@link #hash}. */
+    /** design 4.5: the best number of probes for {@code bitsPerKey} is {@code bitsPerKey × ln 2}: 7 for 10. */
+    static int probesFor(int bitsPerKey) {
+        return Math.clamp(Math.round(bitsPerKey * Math.log(2)), 1, 30);
+    }
+
+    /** Builds a filter holding every key in {@code keyHashes}, each from {@link #hash}, at 10 bits per key. */
     static byte[] build(List<Long> keyHashes) {
-        int bitCount = Math.max(MIN_BITS, keyHashes.size() * BITS_PER_KEY);
+        return build(keyHashes, DEFAULT_BITS_PER_KEY);
+    }
+
+    /** Builds a filter holding every key in {@code keyHashes} with {@code bitsPerKey} bits for each. */
+    static byte[] build(List<Long> keyHashes, int bitsPerKey) {
+        int probes = probesFor(bitsPerKey);
+        int bitCount = Math.max(MIN_BITS, keyHashes.size() * bitsPerKey);
         int bytes = (bitCount + 7) / 8;
         bitCount = bytes * 8;
         byte[] filter = new byte[bytes + 1];
-        filter[bytes] = (byte) PROBES;
+        filter[bytes] = (byte) probes;
         for (long hash : keyHashes) {
             int h1 = (int) hash;
             int h2 = (int) (hash >>> 32);
-            for (int i = 0; i < PROBES; i++) {
+            for (int i = 0; i < probes; i++) {
                 int bit = position(h1 + i * h2, bitCount);
                 filter[bit >>> 3] |= (byte) (1 << (bit & 7));
             }

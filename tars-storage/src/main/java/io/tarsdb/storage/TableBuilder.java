@@ -32,6 +32,7 @@ final class TableBuilder {
 
     private final WritableFile file;
     private final int blockBytes;
+    private final int bloomBitsPerKey;
     private final BlockBuilder data = new BlockBuilder(DATA_RESTART_INTERVAL);
     private final BlockBuilder index = new BlockBuilder(INDEX_RESTART_INTERVAL);
     private final List<Long> keyHashes = new ArrayList<>();
@@ -48,11 +49,16 @@ final class TableBuilder {
     private long rawValueBytes;
 
     TableBuilder(WritableFile file, int blockBytes) {
+        this(file, blockBytes, BloomFilter.DEFAULT_BITS_PER_KEY);
+    }
+
+    TableBuilder(WritableFile file, int blockBytes, int bloomBitsPerKey) {
         if (blockBytes < 1) {
             throw new IllegalArgumentException("block size must be positive: " + blockBytes);
         }
         this.file = file;
         this.blockBytes = blockBytes;
+        this.bloomBitsPerKey = bloomBitsPerKey;
     }
 
     /** Adds an entry; keys must arrive in increasing internal-key order. */
@@ -108,7 +114,7 @@ final class TableBuilder {
         if (!data.isEmpty()) {
             flushDataBlock();
         }
-        BlockHandle filter = writeBlock(BloomFilter.build(keyHashes));
+        BlockHandle filter = writeBlock(BloomFilter.build(keyHashes, bloomBitsPerKey));
         TableProperties properties = new TableProperties(
                 entries, tombstones, smallest, largest, smallestSequence, largestSequence, rawKeyBytes, rawValueBytes);
         BlockHandle propertiesHandle = writeBlock(properties.encode());

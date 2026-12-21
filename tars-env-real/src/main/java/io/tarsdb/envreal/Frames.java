@@ -99,14 +99,21 @@ public final class Frames {
         if (length > MAX_FRAME_BYTES) {
             throw new IllegalArgumentException("a frame of " + length + " bytes is over the limit");
         }
-        byte[] typeAndBody = new byte[1 + body.length];
-        typeAndBody[0] = type;
-        System.arraycopy(body, 0, typeAndBody, 1, body.length);
-        return new ByteWriter(4 + length)
-                .writeFixed32(length)
-                .writeFixed32(Crc32c.of(typeAndBody))
-                .writeBytes(typeAndBody)
-                .toByteArray();
+        // One array, written in place: the body is copied once, and the checksum is computed over the frame's
+        // own bytes rather than over a separate copy of type and body (ADR 0057).
+        byte[] frame = new byte[4 + length];
+        putFixed32(frame, 0, length);
+        frame[8] = type;
+        System.arraycopy(body, 0, frame, 9, body.length);
+        putFixed32(frame, 4, Crc32c.of(frame, 8, 1 + body.length));
+        return frame;
+    }
+
+    private static void putFixed32(byte[] into, int at, int value) {
+        into[at] = (byte) value;
+        into[at + 1] = (byte) (value >>> 8);
+        into[at + 2] = (byte) (value >>> 16);
+        into[at + 3] = (byte) (value >>> 24);
     }
 
     /**

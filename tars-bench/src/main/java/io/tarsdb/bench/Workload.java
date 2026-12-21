@@ -42,11 +42,17 @@ record Workload(
                 .getBytes(java.nio.charset.StandardCharsets.US_ASCII);
     }
 
-    /** A key no fill writes: the same shape, a different prefix. */
+    /**
+     * A key no fill writes, sorting between two that it does: {@code user0000000000000042#} lies after key 42
+     * and before key 43. It falls inside the files' key ranges, so only a bloom filter can rule a file out
+     * (design 15.3: "read missing ... shows the bloom filters working"). A different prefix would sort outside
+     * every file, and the filters would never be asked (ADR 0057).
+     */
     static byte[] missingKey(long number) {
         byte[] key = key(number);
-        key[0] = 'm';
-        return key;
+        byte[] missing = java.util.Arrays.copyOf(key, key.length + 1);
+        missing[key.length] = '#';
+        return missing;
     }
 
     /** The key for operation {@code index}, drawn with {@code random} where the mode needs it. */

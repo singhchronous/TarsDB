@@ -82,6 +82,7 @@ public final class TcpNetwork implements Network, AutoCloseable {
     private final TreeMap<Integer, Dialer> peers = new TreeMap<>();
     private final Map<Long, ClientConnection> clients = new ConcurrentHashMap<>();
     private final Set<Socket> accepted = ConcurrentHashMap.newKeySet();
+    private final Map<Integer, AtomicLong> receivedFrom = new ConcurrentHashMap<>();
     private final AtomicLong nextClientId = new AtomicLong(1);
     private final List<Thread> acceptors = new ArrayList<>();
     private volatile Receiver receiver;
@@ -161,6 +162,31 @@ public final class TcpNetwork implements Network, AutoCloseable {
         return peers.values().stream().mapToLong(Dialer::dropped).sum();
     }
 
+    /**
+     * One peer's traffic (design 16.2): frames sent to it and received from it, frames dropped from its
+     * outbox, connections made to it (more than one means it was reconnected), and frames queued now.
+     */
+    public record PeerStats(
+            int peer, long sent, long sentBytes, long received, long dropped, long connects, int queued) {}
+
+    public List<PeerStats> peerStats() {
+        List<PeerStats> stats = new ArrayList<>();
+        peers.forEach((id, d) -> stats.add(new PeerStats(
+                id,
+                d.sent(),
+                d.sentBytes(),
+                receivedFrom.getOrDefault(id, new AtomicLong()).get(),
+                d.dropped(),
+                d.connects(),
+                d.queued())));
+        return stats;
+    }
+
+    /** Client connections open now. */
+    public int clientConnections() {
+        return clients.size();
+    }
+
     private void accept(ServerSocket server, boolean peerPort) {
         while (!closed) {
             Socket socket;
@@ -201,8 +227,12 @@ public final class TcpNetwork implements Network, AutoCloseable {
                 clients.put(clientId, new ClientConnection(outbox, writer));
                 from = new Endpoint.Client(clientId);
             }
+            AtomicLong received = from instanceof Endpoint.Node n
+                    ? receivedFrom.computeIfAbsent(n.id(), id -> new AtomicLong())
+                    : new AtomicLong();
             while (true) {
                 byte[] message = Frames.readMessage(in);
+                received.incrementAndGet();
                 Receiver r = receiver;
                 if (r != null) {
                     loop.post(() -> r.onMessage(from, message));

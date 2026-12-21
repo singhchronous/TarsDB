@@ -1,0 +1,7 @@
+apiVersion: 1
+providers:
+  - name: tarsdb
+    folder: TarsDB
+    type: file
+    options:
+      path: /var/lib/grafana/dashboards

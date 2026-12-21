@@ -73,6 +73,17 @@ public final class RaftCore {
     // Volatile, leader (design 8.5, 8.7, 9.3).
     private final TreeMap<Integer, Long> nextIndex = new TreeMap<>();
     private final TreeMap<Integer, Long> matchIndex = new TreeMap<>();
+
+    /**
+     * While leader: for each follower, the highest index known to be in its log (design 16.2: per-follower
+     * match index and lag). Empty otherwise.
+     */
+    public java.util.SortedMap<Integer, Long> matchIndexes() {
+        return role == Role.LEADER
+                ? java.util.Collections.unmodifiableSortedMap(new TreeMap<>(matchIndex))
+                : new TreeMap<>();
+    }
+
     private final TreeSet<Integer> snapshotPeers = new TreeSet<>(); // being sent a snapshot (design 10.6)
     private int heartbeatElapsed; // ticks since the last heartbeat
     private int quorumElapsed; // ticks since the last CheckQuorum
@@ -431,7 +442,17 @@ public final class RaftCore {
 
     /**
      * Sends {@code peer} the entries from its next index, up to {@link RaftOptions#maxBatchBytes}, with the index and
-     * term of the entry before them. A lost message is simply sent again at the next heartbeat (ADR 0040).
+     * term of the entry before them, and then moves the next index past them (pipelining, ADR 0057).
+     *
+     * <p>Why move it before the follower answers: without that, every proposal and every reply re-sent all the
+     * entries not yet acknowledged, and each re-send drew a reply that re-sent them again. At 1,500 requests a
+     * second that was 249 frames and 332 KB sent per request. The next index is only the leader's guess of
+     * where to send from; safety rests on the follower's log-matching check (design 8.5), so a wrong guess
+     * costs a rejection, never a wrong commit.
+     *
+     * <p>A lost message is repaired by the next one: it arrives with a previous index the follower does not
+     * have, the follower rejects it, and the rejection moves the next index back (ADR 0040). A heartbeat with
+     * no new entries does the same when nothing else is sent.
      */
     private static final int ENTRY_HEADER_BYTES = 16; // term and index, 8 bytes each
 
@@ -461,6 +482,9 @@ public final class RaftCore {
         }
         sendNow.add(
                 new Outbound(peer, new AppendEntries(term, id, prev, termAt(prev), entries, commitIndex, readContext)));
+        if (!entries.isEmpty()) {
+            nextIndex.put(peer, entries.getLast().index() + 1);
+        }
     }
 
     private void onAppendEntriesReply(int from, AppendEntriesReply reply) {
@@ -483,7 +507,8 @@ public final class RaftCore {
             // Replies can arrive out of order: keep the larger match (design 8.5).
             long match = Math.max(matchIndex.get(from), reply.matchIndex());
             matchIndex.put(from, match);
-            nextIndex.put(from, match + 1);
+            // Entries sent after the ones this reply covers may still be on their way: never move back here.
+            nextIndex.put(from, Math.max(nextIndex.get(from), match + 1));
             advanceCommit();
         } else {
             long next = reply.conflictIndex();

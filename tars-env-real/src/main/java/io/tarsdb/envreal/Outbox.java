@@ -64,6 +64,16 @@ final class Outbox {
         }
     }
 
+    /** Frames waiting now. */
+    int size() {
+        lock.lock();
+        try {
+            return frames.size();
+        } finally {
+            lock.unlock();
+        }
+    }
+
     /** Frames dropped because the outbox was full. */
     long dropped() {
         lock.lock();

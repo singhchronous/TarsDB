@@ -70,12 +70,14 @@ final class FlushJob {
     private final Storage storage;
     private final String directory;
     private final int blockBytes;
+    private final int bloomBitsPerKey;
     private final PlantedBugs bugs;
 
-    FlushJob(Storage storage, String directory, int blockBytes, PlantedBugs bugs) {
+    FlushJob(Storage storage, String directory, int blockBytes, int bloomBitsPerKey, PlantedBugs bugs) {
         this.storage = storage;
         this.directory = directory;
         this.blockBytes = blockBytes;
+        this.bloomBitsPerKey = bloomBitsPerKey;
         this.bugs = bugs;
     }
 
@@ -84,7 +86,7 @@ final class FlushJob {
         WritableFile file = storage.create(path);
         try {
             // Step 1: write the whole file.
-            TableBuilder builder = new TableBuilder(file, blockBytes);
+            TableBuilder builder = new TableBuilder(file, blockBytes, bloomBitsPerKey);
             Optional<Entry> entry = input.memtable().first();
             while (entry.isPresent()) {
                 builder.add(entry.get().key(), entry.get().value());

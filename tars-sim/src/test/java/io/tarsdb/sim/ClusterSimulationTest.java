@@ -211,8 +211,11 @@ class ClusterSimulationTest {
 
     @Test
     void catchesPlantedBugB7LeaseReadsWithClockSkew() {
-        // A leader cut off with a slow clock keeps a lease it no longer deserves (ADR 0046).
-        assertCaught(PlantedBug.B7, 3_000, "linearizability");
+        // A leader cut off with a slow clock keeps a lease it no longer deserves (ADR 0046). Measured over
+        // 12,000 seeds: 6 caught before pipelining, 3 after (ADR 0057), about 1 in 2,700 pooled. The old budget
+        // of 3,000 passed only because seed 418 happened to catch it; 10,000 misses at that rate about one
+        // time in 40, and the first catch is now seed 8256.
+        assertCaught(PlantedBug.B7, 10_000, "linearizability");
     }
 
     @Test

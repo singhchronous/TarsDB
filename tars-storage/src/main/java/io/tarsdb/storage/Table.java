@@ -130,7 +130,7 @@ final class Table implements AutoCloseable {
     /** The newest version of {@code userKey} in this file (design 6.6, step 4). */
     Lookup get(Bytes userKey) throws IOException {
         if (!filter.mayContain(userKey)) {
-            return new Lookup.Missing(); // "definitely not": no data block read at all
+            return Lookup.Missing.FILTERED; // "definitely not": no data block read at all
         }
         byte[] target = InternalKey.seekNewest(userKey).encode();
         Block.Cursor indexCursor = index.cursor();

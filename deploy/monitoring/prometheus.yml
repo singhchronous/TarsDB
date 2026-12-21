@@ -1,0 +1,8 @@
+# Prometheus for the local cluster (design 16.2, ADR 0055): reads each node's /metrics every 5 seconds.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+scrape_configs:
+  - job_name: tarsdb
+    static_configs:
+      - targets: ["node1:7201", "node2:7201", "node3:7201"]
