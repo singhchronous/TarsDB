@@ -503,6 +503,17 @@ public final class ClusterSimulation {
         return simulation.run();
     }
 
+    /** A run's result and its client history, for the nightly Porcupine cross-check (design 14.4, ADR 0054). */
+    public record WithHistory(Result result, List<Operation> history) {}
+
+    /** Runs the plan the seed generates and keeps the history the clients recorded, whether or not it passed. */
+    public static WithHistory runKeepingHistory(long seed, PlantedBugs bugs) {
+        ClusterSimulation simulation = new ClusterSimulation(seed, generatePlan(seed, bugs), bugs);
+        simulation.noReplay = true;
+        Result result = simulation.run();
+        return new WithHistory(result, simulation.workload.history());
+    }
+
     /**
      * Runs a given plan without replaying it for the failure report's window: the minimiser runs a plan
      * hundreds of times and needs only to know which checker failed.

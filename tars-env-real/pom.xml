@@ -17,6 +17,10 @@
   <dependencies>
     <dependency>
       <groupId>io.tarsdb</groupId>
+      <artifactId>tars-common</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>io.tarsdb</groupId>
       <artifactId>tars-env</artifactId>
     </dependency>
   </dependencies>

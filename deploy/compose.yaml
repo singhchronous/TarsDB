@@ -1,0 +1,49 @@
+# The local cluster (design 11.8, ADR 0054): three nodes, each with its own data volume, and Toxiproxy between
+# them for real network faults (design 14.3). Clients and `tars status` reach the nodes directly, from this
+# machine, on ports 7101-7103 and 7201-7203; the Toxiproxy API is on 8474.
+#
+#   mvn -q package -DskipTests && docker compose -f deploy/compose.yaml up -d --build
+name: tarsdb
+
+x-node: &node
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  image: tarsdb:local
+  depends_on: [toxiproxy]
+  stop_grace_period: 15s
+
+services:
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes:
+      - ./toxiproxy.json:/config/toxiproxy.json:ro
+    ports:
+      - "8474:8474"
+
+  node1:
+    <<: *node
+    volumes:
+      - ./conf/node1.conf:/etc/tars/node.conf:ro
+      - data1:/var/lib/tars
+    ports: ["7101:7101", "7201:7201"]
+
+  node2:
+    <<: *node
+    volumes:
+      - ./conf/node2.conf:/etc/tars/node.conf:ro
+      - data2:/var/lib/tars
+    ports: ["7102:7101", "7202:7201"]
+
+  node3:
+    <<: *node
+    volumes:
+      - ./conf/node3.conf:/etc/tars/node.conf:ro
+      - data3:/var/lib/tars
+    ports: ["7103:7101", "7203:7201"]
+
+volumes:
+  data1:
+  data2:
+  data3:

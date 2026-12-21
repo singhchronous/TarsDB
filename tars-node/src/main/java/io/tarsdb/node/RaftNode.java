@@ -65,6 +65,9 @@ public final class RaftNode implements DurableLog.Listener {
     /** design 11.3: checkpoints for snapshot transfer. */
     public static final String CHECKPOINT_DIRECTORY = "checkpoints";
 
+    /** How often a shutdown checks whether the log and the engine have finished their work. */
+    private static final long SHUTDOWN_POLL_NANOS = 10_000_000L;
+
     /**
      * How a node is set up.
      *
@@ -193,6 +196,7 @@ public final class RaftNode implements DurableLog.Listener {
     private long lastTickNanos; // the clock reading the last tick stands for
     private Optional<Exception> failure = Optional.empty();
     private Optional<Observer> observer = Optional.empty();
+    private boolean stopping; // a polite shutdown has begun (design 11.5)
 
     // Log truncation (design 10.2, ADR 0049).
     private final TreeMap<Long, Long> segmentLimits = new TreeMap<>(); // segment -> highest entry before it
@@ -354,7 +358,7 @@ public final class RaftNode implements DurableLog.Listener {
     }
 
     private void onMessage(Network.Endpoint from, byte[] bytes) {
-        if (failure.isPresent()) {
+        if (failure.isPresent() || stopping) {
             return;
         }
         try {
@@ -643,6 +647,52 @@ public final class RaftNode implements DurableLog.Listener {
         fail(error);
     }
 
+    /**
+     * A polite stop (design 11.5): the node stops ticking and answering, sends waiting clients elsewhere, lets
+     * the log finish what is queued and the engine flush its memtable, then closes both and runs {@code done}
+     * on the event loop. A restart then replays less. Nothing here is needed for correctness: {@code kill -9}
+     * skips all of it, and recovery must still be right, which is what the tests do most (ADR 0053).
+     *
+     * <p>A leader does not hand over its leadership first (design 11.5 asks for a step-down): the others elect
+     * a new leader within an election timeout, as after a crash.
+     */
+    public void shutdown(Runnable done) {
+        if (stopping) {
+            return;
+        }
+        stopping = true;
+        if (tickTimer != null) {
+            tickTimer.cancel();
+        }
+        Result elsewhere = new Result.NotLeader(Optional.empty());
+        pendingWrites.values().forEach(w -> reply(w.client(), w.requestId(), elsewhere));
+        pendingReads.values().forEach(r -> reply(r.client(), r.requestId(), elsewhere));
+        pendingWrites.clear();
+        pendingReads.clear();
+        if (failure.isEmpty()) {
+            engine.flush();
+        }
+        finishShutdownWhenQuiet(done);
+    }
+
+    private void finishShutdownWhenQuiet(Runnable done) {
+        boolean quiet = failure.isPresent()
+                || (!log.flushInFlight() && log.lastDurable() >= log.lastAppended() && !engine.backgroundBusy());
+        if (!quiet) {
+            env.timers().schedule(SHUTDOWN_POLL_NANOS, () -> finishShutdownWhenQuiet(done));
+            return;
+        }
+        if (failure.isEmpty()) {
+            try {
+                log.close();
+                engine.close();
+            } catch (IOException e) {
+                failure = Optional.of(e); // reported by failure(); a restart recovers as after a crash
+            }
+        }
+        done.run();
+    }
+
     /** design 7.7: after a failed write nothing on disk can be trusted to match memory; stop. */
     private void fail(Exception error) {
         if (failure.isPresent()) {
@@ -658,7 +708,7 @@ public final class RaftNode implements DurableLog.Listener {
 
     /** Work that waits on the state of things rather than on one input: run after every event. */
     private void afterEvent() {
-        if (failure.isPresent()) {
+        if (failure.isPresent() || stopping) {
             return;
         }
         try {

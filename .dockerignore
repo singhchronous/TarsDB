@@ -1,0 +1,3 @@
+# The image needs only the server jar.
+*
+!tars-server/target/tars.jar

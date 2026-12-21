@@ -5,15 +5,18 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 7 of 10** (snapshots). A single-node LSM store that survives 10,000 simulated crashes,
+> Status: **milestone 8 of 10** (the real runtime). A single-node LSM store that survives 10,000 simulated crashes,
 > and a Raft-replicated store checked across 2,000 simulated clusters with partitions, message loss,
 > duplication, crashes, process pauses, clocks that drift or jump, failed fsyncs and flipped bits. Logs are
 > truncated, and followers that fall behind catch up by snapshot: the engine's files, sent in chunks and
 > installed atomically. Simulated clients write and read through the real client library, by ReadIndex or by
 > lease. Over two million client operations are checked linearizable, the Raft invariants hold after every
 > event, nodes that applied the same entries hold the same data, and the planted bugs B1 to B9 and B13 to B16
-> are each caught. A failing seed comes with a report and a fault plan that can be minimised. Next: the real
-> runtime.
+> are each caught. A failing seed comes with a report and a fault plan that can be minimised. The same code
+> runs as real processes over TCP: three nodes in Docker survive kill -9 of the leader, rolling restarts, a
+> full-cluster crash, a partitioned leader and a slow, lossy network, with every client history checked
+> linearizable, and the checker agrees with [Porcupine](https://github.com/anishathalye/porcupine) nightly.
+> Next: performance.
 
 ## Build
 
@@ -30,6 +33,11 @@ mvn -pl tars-sim test -Dtest=ClusterSimulationTest  # just the cluster simulatio
 `mvn package` also builds three runnable jars:
 
 ```bash
+java -jar tars-server/target/tars.jar server --config node1.conf   # run a node (settings: design 11.6)
+java -jar tars-server/target/tars.jar put k v                     # client commands read tars.conf, or --config FILE
+java -jar tars-server/target/tars.jar get k
+java -jar tars-server/target/tars.jar cas k old new               # or: cas k --absent new
+java -jar tars-server/target/tars.jar status                      # each node's role, term and indexes
 java -jar tars-server/target/tars.jar verify <data-dir>       # check every checksum; exit 1 on damage
 java -jar tars-server/target/tars.jar dump-sst <file.sst>     # an SSTable's properties and entries
 java -jar tars-server/target/tars.jar dump-log <dir>          # the records of every log segment
@@ -47,6 +55,25 @@ java -jar tars-sim/target/tars-sim.jar minimize --seed 418 --bug B7 --out min.pl
 ```
 
 Benchmark numbers mean something only on native Linux: on macOS, fsync returns before the data is on disk.
+
+## Running a cluster
+
+[`deploy/`](deploy/) runs three nodes in Docker Compose, with [Toxiproxy](https://github.com/Shopify/toxiproxy)
+on every link between them for network faults. Clients reach the nodes on ports 7101 to 7103, and status on
+7201 to 7203. Needs Docker.
+
+```bash
+deploy/smoke-test.sh                 # build, start the cluster, write and read a key
+java -jar tars-server/target/tars.jar --config deploy/tars.conf status
+deploy/fault-tests.sh                # the real-process fault tests, about 2 minutes
+docker compose -f deploy/compose.yaml down --volumes
+```
+
+The fault tests (design 14.3) kill the leader with `kill -9` again and again, restart every node in turn,
+crash all three at once, cut the leader off from its peers, and slow and break every link, while five
+clients write and read. Every client history must be linearizable, by the same checker the simulator uses.
+They run nightly in [GitHub Actions](.github/workflows/nightly.yml), with 10,000 more simulation seeds and the
+[Porcupine cross-check](tools/porcupine-check/main.go), on any night main has changed.
 
 ## Crash testing
 
@@ -187,10 +214,10 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 | `tars-raft` | Raft core: elections, PreVote, CheckQuorum (4); replication, commit, ReadIndex (5); snapshots (7) | 4–7 |
 | `tars-node` | Raft node and message codec (4); state machine, sessions, event loop (5); checkpoints, snapshot transfer and install, log truncation (7) | 4–7 |
 | `tars-client` | Client library: leader discovery, retries with backoff, sessions | 5 |
-| `tars-env-real` | Real files, event loop and worker threads (3); TCP and clock | 3, 8 |
-| `tars-server` | `tars` command-line tools (3), checkpoint verification (7); server process | 3, 7, 8 |
-| `tars-check` | Raft invariant checker (4); linearizability checker (5) | 4–6 |
-| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5); clocks, pauses, minimiser, command line (6); disk faults, convergence, coverage counters (7) | 1–7 |
+| `tars-env-real` | Real files, event loop and worker threads (3); TCP frames and connections, clock, timers (8) | 3, 8 |
+| `tars-server` | `tars` command-line tools (3), checkpoint verification (7); server process, configuration, status endpoint, client commands, real-process fault tests (8) | 3, 7, 8 |
+| `tars-check` | Raft invariant checker (4); linearizability checker (5); history export for Porcupine (8) | 4–8 |
+| `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5); clocks, pauses, minimiser, command line (6); disk faults, convergence, coverage counters (7); history export (8) | 1–8 |
 | `tars-bench` | Engine benchmarks against RocksDB (3); cluster benchmarks | 3, 9 |
 
 ## Documents

@@ -1,0 +1,110 @@
+# The nightly job (design 14.4, ADR 0054): a large simulation run, the cross-check of our linearizability
+# checker against Porcupine, and the real-process fault tests on three nodes in Docker (design 14.3).
+#
+# It runs at 02:00 UTC, but only if main has a commit this job has not yet passed on: on a night with
+# nothing new it stops after one short step. "Run workflow" on the Actions page runs it at any time.
+name: nightly
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: "Simulation seeds to run"
+        default: "10000"
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          tested=$(gh run list --repo "${{ github.repository }}" --workflow nightly.yml --branch main \
+            --status success --limit 1 --json headSha --jq '.[0].headSha // ""')
+          if [ "$tested" = "${{ github.sha }}" ]; then
+            echo "main is at $tested, which already passed: nothing new to test"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  simulation:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - run: mvn -B -ntp install -DskipTests
+      # New seeds every night, after the 2,000 every push runs: a failing seed prints its replay command.
+      - name: Large simulation run
+        run: |
+          count=${{ github.event.inputs.seeds || '10000' }}
+          first=$((100000 + ${{ github.run_number }} * count))
+          java -jar tars-sim/target/tars-sim.jar run --seeds "$first..$((first + count - 1))"
+
+  porcupine:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/porcupine-check/go.mod
+          cache-dependency-path: tools/porcupine-check/go.sum
+      - run: mvn -B -ntp install -DskipTests
+      - name: Export histories, ours and B6's (which breaks reads, so some are not linearizable)
+        run: |
+          java -jar tars-sim/target/tars-sim.jar export --seeds 1..300 --out histories/clean
+          java -jar tars-sim/target/tars-sim.jar export --seeds 1..300 --bug B6 --out histories/b6
+      - name: Porcupine must agree with our checker on every history
+        working-directory: tools/porcupine-check
+        run: |
+          go run . ../../histories/clean
+          go run . ../../histories/b6
+
+  real-process:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+      - run: mvn -B -ntp install -DskipTests
+      - name: Real-process fault tests
+        run: mvn -B -ntp -pl tars-server test -Preal-process -Dtest=RealProcessFaultTest -Dsurefire.failIfNoSpecifiedTests=false
+      - name: Keep the nodes' logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: real-process-logs
+          path: tars-server/target/real-process-logs/

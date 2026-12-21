@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- design 16.1: one JSON object per line, on standard output, where Docker collects it. Every line carries
+     the node id, term and role (as MDC fields) and a timestamp. -->
+<configuration>
+  <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder class="ch.qos.logback.classic.encoder.JsonEncoder">
+      <withSequenceNumber>false</withSequenceNumber>
+      <withNanoseconds>false</withNanoseconds>
+      <withContext>false</withContext>
+      <withThreadName>false</withThreadName>
+      <withMessage>false</withMessage>
+      <withArguments>false</withArguments>
+      <withFormattedMessage>true</withFormattedMessage>
+    </encoder>
+  </appender>
+  <root level="INFO">
+    <appender-ref ref="STDOUT"/>
+  </root>
+</configuration>

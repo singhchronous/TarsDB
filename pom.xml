@@ -54,6 +54,8 @@
     <shade-plugin.version>3.6.2</shade-plugin.version>
     <hdrhistogram.version>2.2.2</hdrhistogram.version>
     <rocksdb.version>11.14.0</rocksdb.version>
+    <slf4j.version>2.0.17</slf4j.version>
+    <logback.version>1.5.18</logback.version>
     <palantir-java-format.version>2.103.0</palantir-java-format.version>
   </properties>
 
@@ -121,6 +123,18 @@
         <groupId>io.tarsdb</groupId>
         <artifactId>tars-sim</artifactId>
         <version>${project.version}</version>
+      </dependency>
+
+      <!-- The server process only (design 11.9, 16.1): logging, one JSON object per line. -->
+      <dependency>
+        <groupId>org.slf4j</groupId>
+        <artifactId>slf4j-api</artifactId>
+        <version>${slf4j.version}</version>
+      </dependency>
+      <dependency>
+        <groupId>ch.qos.logback</groupId>
+        <artifactId>logback-classic</artifactId>
+        <version>${logback.version}</version>
       </dependency>
 
       <!-- Benchmarks only (design 15): latency histograms, and the reference engine (15.1, principle 4). -->

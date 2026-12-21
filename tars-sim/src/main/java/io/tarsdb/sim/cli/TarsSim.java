@@ -1,5 +1,7 @@
 package io.tarsdb.sim.cli;
 
+import io.tarsdb.check.HistoryJson;
+import io.tarsdb.check.LinearizabilityChecker;
 import io.tarsdb.common.PlantedBug;
 import io.tarsdb.common.PlantedBugs;
 import io.tarsdb.node.RaftNode;
@@ -28,6 +30,7 @@ import java.util.concurrent.Future;
  *   tars-sim replay --seed 48213 --trace    one seed, with its full event log
  *   tars-sim minimize --seed 48213          shrink its fault plan
  *   tars-sim plan --seed 48213              print the plan a seed generates
+ *   tars-sim export --seeds 1..200 --out d  write each seed's client history as JSON, for Porcupine
  * </pre>
  *
  * <p>Every command takes {@code --bug B7} (or {@code --bug B6,B8}) to switch planted bugs on; {@code replay}
@@ -63,6 +66,7 @@ public final class TarsSim {
                 case "replay" -> replay(a);
                 case "minimize" -> minimize(a);
                 case "plan" -> plan(a);
+                case "export" -> export(a);
                 default -> throw new Usage("unknown command " + args[0]);
             };
         } catch (Usage | IllegalArgumentException e) {
@@ -80,7 +84,8 @@ public final class TarsSim {
               tars-sim run --seeds A..B [--bug B7] [--threads N]
               tars-sim replay --seed N [--bug B7] [--plan FILE] [--trace]
               tars-sim minimize --seed N [--bug B7] [--plan FILE] [--out FILE]
-              tars-sim plan --seed N [--bug B7]""";
+              tars-sim plan --seed N [--bug B7]
+              tars-sim export --seeds A..B --out DIR [--threads N]""";
 
     // ---- Commands ----------------------------------------------------------------------------------------
 
@@ -196,6 +201,48 @@ public final class TarsSim {
                     + bugFlag(bugs) + " --plan " + file.get());
         }
         return 1;
+    }
+
+    /**
+     * Writes each seed's client history, with our checker's verdict, as {@code DIR/seed-N.json} (ADR 0054):
+     * the nightly job checks them again with Porcupine and fails on any disagreement (design 14.4).
+     */
+    private int export(Arguments a) throws IOException {
+        long[] range = a.seeds();
+        Path dir = Path.of(a.option("out").orElseThrow(() -> new Usage("--out DIR is needed")));
+        Files.createDirectories(dir);
+        int threads = a.intOption("threads", Runtime.getRuntime().availableProcessors());
+        PlantedBugs bugs = a.bugs();
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        try {
+            List<Future<Integer>> futures = new ArrayList<>();
+            for (long seed = range[0]; seed <= range[1]; seed++) {
+                long s = seed;
+                futures.add(pool.submit(() -> {
+                    ClusterSimulation.WithHistory run = ClusterSimulation.runKeepingHistory(s, bugs);
+                    LinearizabilityChecker.Verdict verdict =
+                            LinearizabilityChecker.check(run.history(), ClusterSimulation.CHECK_STEPS);
+                    Files.writeString(
+                            dir.resolve("seed-" + s + ".json"),
+                            HistoryJson.write(s, verdict, run.history()),
+                            StandardCharsets.UTF_8);
+                    return run.history().size();
+                }));
+            }
+            long operations = 0;
+            for (Future<Integer> f : futures) {
+                operations += f.get();
+            }
+            out.printf("%d histories, %d operations, written to %s%n", futures.size(), operations, dir);
+            return 0;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("interrupted", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("a simulation threw: " + e.getCause(), e.getCause());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private int plan(Arguments a) {

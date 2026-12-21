@@ -1,0 +1,38 @@
+[
+  {
+    "name": "node1-to-node2",
+    "listen": "[::]:7012",
+    "upstream": "node2:7001",
+    "enabled": true
+  },
+  {
+    "name": "node1-to-node3",
+    "listen": "[::]:7013",
+    "upstream": "node3:7001",
+    "enabled": true
+  },
+  {
+    "name": "node2-to-node1",
+    "listen": "[::]:7021",
+    "upstream": "node1:7001",
+    "enabled": true
+  },
+  {
+    "name": "node2-to-node3",
+    "listen": "[::]:7023",
+    "upstream": "node3:7001",
+    "enabled": true
+  },
+  {
+    "name": "node3-to-node1",
+    "listen": "[::]:7031",
+    "upstream": "node1:7001",
+    "enabled": true
+  },
+  {
+    "name": "node3-to-node2",
+    "listen": "[::]:7032",
+    "upstream": "node2:7001",
+    "enabled": true
+  }
+]
