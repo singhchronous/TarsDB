@@ -1,0 +1,10 @@
+# node 1
+model name	: AMD EPYC 7763 64-Core Processor
+processors: 2
+               total        used        free      shared  buff/cache   available
+Mem:           7.7Gi       550Mi       6.3Gi       4.0Mi       1.2Gi       7.2Gi
+data folder: /mnt/tarsdb
+SOURCE    FSTYPE  SIZE TARGET
+/dev/sdb1 ext4   15.6G /mnt
+1000 synchronous 4 KiB writes (dd oflag=dsync), the cost of one fsync on this disk:
+4096000 bytes (4.1 MB, 3.9 MiB) copied, 0.70502 s, 5.8 MB/s

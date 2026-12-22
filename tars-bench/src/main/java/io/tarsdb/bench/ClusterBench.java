@@ -32,7 +32,8 @@ import org.HdrHistogram.Histogram;
  *   java -jar tars-bench.jar cluster [--target tars|etcd] [--config deploy/tars.conf] [--etcd URL,URL,...]
  *        [--rates 200,400,800] [--warmup 5] [--duration 20] [--mix write|read|ycsb-a|ycsb-b]
  *        [--value BYTES] [--keys N] [--sessions N] [--loops N] [--read-mode READ_INDEX|LEASE|...]
- *        [--failover TRIALS] [--compose deploy/compose.yaml] [--out FILE]
+ *        [--failover TRIALS] [--compose deploy/compose.yaml] [--kill CMD --restart CMD] [--note TEXT]
+ *        [--out FILE]
  * </pre>
  *
  * <p>A sweep runs the open-loop generator ({@link OpenLoop}) at each offered rate in turn and prints one row
@@ -40,7 +41,12 @@ import org.HdrHistogram.Histogram;
  * offered, or the tail grows by orders of magnitude, the system has saturated.
  *
  * <p>{@code --failover N} instead kills the leader's container N times and times each from the kill to the
- * first successful write that started after it (design 15.4: "failover time").
+ * first successful write that started after it (design 15.4: "failover time"). For a cluster of plain
+ * processes, such as the one on cloud machines (ADR 0058), {@code --kill} and {@code --restart} give shell
+ * commands instead, with {@code {node}} replaced by the leader's id.
+ *
+ * <p>{@code --note} adds a line to the method, for what the command line cannot show: where the generator
+ * runs, which machines the nodes are.
  *
  * <p>The report states the method first (design 15.1). Runs anywhere but Linux are labelled "not comparable"
  * (ADR 0056): the Docker cluster's fsync, inside Docker Desktop's Linux VM, returns in about 0.14 ms where a
@@ -76,7 +82,7 @@ public final class ClusterBench {
         System.err.println("usage: java -jar tars-bench.jar cluster [--target tars|etcd] [--config FILE] [--etcd URLS]"
                 + " [--rates R,R,...] [--warmup S] [--duration S] [--mix write|read|ycsb-a|ycsb-b] [--value BYTES]"
                 + " [--keys N] [--sessions N] [--loops N] [--read-mode MODE] [--failover TRIALS] [--compose FILE]"
-                + " [--out FILE]");
+                + " [--kill CMD --restart CMD] [--note TEXT] [--out FILE]");
         System.exit(2);
     }
 
@@ -89,15 +95,10 @@ public final class ClusterBench {
         int valueBytes = Integer.parseInt(flag("value", "100"));
         long keys = Long.parseLong(flag("keys", "10000"));
         OpenLoop.Mix mix = OpenLoop.Mix.parse(flag("mix", "write"));
-        ClientConfig config = ClientConfig.read(Path.of(flag("config", "deploy/tars.conf")));
-        if (flags.containsKey("read-mode")) {
-            config = new ClientConfig(
-                    config.clusterId(), config.clients(), config.status(), ReadMode.valueOf(flags.get("read-mode")));
-        }
         try (KvTarget target = switch (targetName) {
             case "tars" ->
                 new TarsTarget(
-                        config,
+                        tarsConfig(),
                         TarsClient.Options.defaults(),
                         Integer.parseInt(flag("sessions", "64")),
                         Integer.parseInt(flag("loops", "4")));
@@ -109,9 +110,9 @@ public final class ClusterBench {
             method(arguments, target, mix, valueBytes, keys);
             if (flags.containsKey("failover")) {
                 if (!targetName.equals("tars")) {
-                    throw new IllegalArgumentException("--failover runs against the TarsDB cluster in Docker");
+                    throw new IllegalArgumentException("--failover runs against a TarsDB cluster");
                 }
-                failover(target, config, Integer.parseInt(flags.get("failover")));
+                failover(target, tarsConfig(), Integer.parseInt(flags.get("failover")));
             } else {
                 sweep(target, mix, valueBytes, keys);
             }
@@ -119,6 +120,16 @@ public final class ClusterBench {
         if (flags.containsKey("out")) {
             Files.write(Path.of(flags.get("out")), lines);
         }
+    }
+
+    /** The TarsDB cluster's addresses; read only when the target is TarsDB, so etcd runs need no such file. */
+    private ClientConfig tarsConfig() throws Exception {
+        ClientConfig config = ClientConfig.read(Path.of(flag("config", "deploy/tars.conf")));
+        if (flags.containsKey("read-mode")) {
+            config = new ClientConfig(
+                    config.clusterId(), config.clients(), config.status(), ReadMode.valueOf(flags.get("read-mode")));
+        }
+        return config;
     }
 
     // ---- The method (design 15.1) ----
@@ -142,6 +153,7 @@ public final class ClusterBench {
         print("- date: " + LocalDate.now());
         print("- machine: " + System.getProperty("os.name") + " " + System.getProperty("os.version") + " ("
                 + System.getProperty("os.arch") + "), " + Runtime.getRuntime().availableProcessors() + " CPUs");
+        cpuModel().ifPresent(model -> print("- processor: " + model));
         print("- Java: " + System.getProperty("java.vm.name") + " " + System.getProperty("java.runtime.version"));
         print("- generator JVM flags: "
                 + String.join(" ", ManagementFactory.getRuntimeMXBean().getInputArguments()));
@@ -150,7 +162,22 @@ public final class ClusterBench {
         print("- load: open loop (design 15.2): fixed rate, each operation timed from when it was due; mix "
                 + mix.name() + "; " + keys + " keys of 20 bytes, uniform; values " + valueBytes + " random bytes");
         print("- every write is on disk on a majority before it is acknowledged; latencies in microseconds");
+        if (flags.containsKey("note")) {
+            print("- setup: " + flags.get("note"));
+        }
         print("");
+    }
+
+    /** The processor's name on Linux, where {@code /proc/cpuinfo} has it; cloud machines differ by model. */
+    private static Optional<String> cpuModel() {
+        try {
+            return Files.readAllLines(Path.of("/proc/cpuinfo")).stream()
+                    .filter(line -> line.startsWith("model name"))
+                    .map(line -> line.substring(line.indexOf(':') + 1).trim())
+                    .findFirst();
+        } catch (IOException e) {
+            return Optional.empty();
+        }
     }
 
     // ---- Offered load against latency ----
@@ -201,21 +228,27 @@ public final class ClusterBench {
     private static final Pattern LEADER = Pattern.compile("\"role\":\"LEADER\"");
 
     /**
-     * Each trial: find the leader from {@code /status}, kill its container with SIGKILL, then write once every
-     * 10 ms; the failover time is from the kill to the first write, sent after the kill, that succeeds. The
-     * killed node is restarted and the cluster left to settle before the next trial.
+     * Each trial: find the leader from {@code /status}, kill it with SIGKILL, then write once every 10 ms; the
+     * failover time is from the kill to the first write, sent after the kill, that succeeds. The clock starts
+     * when the kill command returns: the leader is dead by then, and the command's own time (an ssh connection
+     * to a cloud machine, say) is not the cluster's. That time is shown beside each trial, as the uncertainty. The killed node
+     * is restarted and the cluster left to settle before the next trial. By default the nodes are the Docker
+     * cluster's containers; {@code --kill} and {@code --restart} replace that with any shell command.
      */
     private void failover(KvTarget target, ClientConfig config, int trials) throws Exception {
         String compose = flag("compose", "deploy/compose.yaml");
+        String kill = flag("kill", "docker compose -f " + compose + " kill -s KILL node{node}");
+        String restart = flag("restart", "docker compose -f " + compose + " start node{node}");
         HttpClient http =
                 HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(1)).build();
         Histogram times = new Histogram(3);
-        print("| trial | leader killed | failover ms |");
-        print("|---:|---:|---:|");
+        print("| trial | leader killed | failover ms | kill command ms |");
+        print("|---:|---:|---:|---:|");
         for (int trial = 1; trial <= trials; trial++) {
             int leader = waitForLeader(http, config);
+            long killStarted = System.nanoTime();
+            shell(kill.replace("{node}", Integer.toString(leader)));
             long killedAt = System.nanoTime();
-            docker(compose, "kill", "-s", "KILL", "node" + leader);
             long failover = -1;
             for (long n = 0; failover < 0; n++) {
                 long sentAt = System.nanoTime();
@@ -228,8 +261,14 @@ public final class ClusterBench {
                 }
             }
             times.recordValue(failover);
-            print(String.format(Locale.ROOT, "| %d | %d | %,.0f |", trial, leader, failover / 1e6));
-            docker(compose, "start", "node" + leader);
+            print(String.format(
+                    Locale.ROOT,
+                    "| %d | %d | %,.0f | %,.0f |",
+                    trial,
+                    leader,
+                    failover / 1e6,
+                    (killedAt - killStarted) / 1e6));
+            shell(restart.replace("{node}", Integer.toString(leader)));
             waitUntilAllReady(http, config);
         }
         print("");
@@ -285,13 +324,13 @@ public final class ClusterBench {
         }
     }
 
-    private static void docker(String compose, String... command) throws IOException, InterruptedException {
-        List<String> line = new ArrayList<>(List.of("docker", "compose", "-f", compose));
-        line.addAll(List.of(command));
-        Process process = new ProcessBuilder(line).redirectErrorStream(true).start();
+    private static void shell(String command) throws IOException, InterruptedException {
+        Process process = new ProcessBuilder("sh", "-c", command)
+                .redirectErrorStream(true)
+                .start();
         String output = new String(process.getInputStream().readAllBytes(), java.nio.charset.StandardCharsets.UTF_8);
         if (process.waitFor() != 0) {
-            throw new IOException(String.join(" ", line) + " failed: " + output);
+            throw new IOException(command + " failed: " + output);
         }
     }
 }

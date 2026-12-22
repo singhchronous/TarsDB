@@ -43,6 +43,7 @@ java -jar tars-server/target/tars.jar dump-sst <file.sst>     # an SSTable's pro
 java -jar tars-server/target/tars.jar dump-log <dir>          # the records of every log segment
 java --enable-native-access=ALL-UNNAMED -jar tars-bench/target/tars-bench.jar engine --keys 1000000 --out report.md
 java -jar tars-bench/target/tars-bench.jar cluster --rates 500,1000,2000   # open-loop load on a running cluster
+deploy/azure/bench.sh up && deploy/azure/bench.sh run && deploy/azure/bench.sh down   # the published runs, on three cloud machines
 ```
 
 The simulator's command line (design 12.9):
