@@ -28,3 +28,6 @@ jobs:
 
       - name: Build, check formatting, run all tests
         run: mvn -B -ntp verify
+
+      - name: The README's one-command demo still works (milestone 10)
+        run: ./demo.sh

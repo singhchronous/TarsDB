@@ -5,18 +5,58 @@ storage engine and Raft replication. Its correctness is checked by **determinist
 cluster runs in one process against a simulated network, clock and disk, so every failure replays exactly
 from a single seed.
 
-> Status: **milestone 8 of 10** (the real runtime). A single-node LSM store that survives 10,000 simulated crashes,
-> and a Raft-replicated store checked across 2,000 simulated clusters with partitions, message loss,
-> duplication, crashes, process pauses, clocks that drift or jump, failed fsyncs and flipped bits. Logs are
-> truncated, and followers that fall behind catch up by snapshot: the engine's files, sent in chunks and
-> installed atomically. Simulated clients write and read through the real client library, by ReadIndex or by
-> lease. Over two million client operations are checked linearizable, the Raft invariants hold after every
-> event, nodes that applied the same entries hold the same data, and the planted bugs B1 to B9 and B13 to B16
-> are each caught. A failing seed comes with a report and a fault plan that can be minimised. The same code
-> runs as real processes over TCP: three nodes in Docker survive kill -9 of the leader, rolling restarts, a
-> full-cluster crash, a partitioned leader and a slow, lossy network, with every client history checked
-> linearizable, and the checker agrees with [Porcupine](https://github.com/anishathalye/porcupine) nightly.
-> Next: performance.
+```bash
+./demo.sh     # needs JDK 25 and Maven: builds the simulator, runs 300 simulated clusters that must all pass,
+              # then switches on a planted bug and shows the simulator catching it
+```
+
+**What it is.** Three or five nodes keep the same data by [Raft](https://raft.github.io/raft.pdf). A write is
+acknowledged only once a majority has it on disk; a read returns the latest acknowledged write
+(linearizable), by ReadIndex or by lease. Each node stores its data in its own LSM-tree engine: a
+write-ahead log, memtables, SSTables with bloom filters, leveled compaction. Followers that fall behind catch
+up by snapshot, and logs are truncated. All of it was built for this project; the only runtime dependency of
+the core is the JDK.
+
+**How it is checked.** Every line of the database's core runs single-threaded behind one interface, `Env`,
+for time, randomness, disk and network. The simulator implements `Env` with a virtual clock, a lossy network
+and a disk that keeps only what a real disk guarantees, so a whole cluster runs in one process and every run
+replays exactly from its seed. Each seed throws partitions, crashes, process pauses, drifting and jumping
+clocks, failed fsyncs and flipped bits at the cluster while simulated clients use it; afterwards a checker
+proves every client history linearizable, and Raft's invariants are checked after every event. 16 planted
+bugs (design 13.5) are each caught, by the cluster simulator or the engine's crash simulator. The simulator found [six real bugs](docs/bugs/) during development.
+
+**How it performs** ([results](docs/results/README.md), three 2-vCPU cloud machines, etcd on the same
+machines). Up to 8,000 writes a second, each on disk on a majority before it is acknowledged, TarsDB's median
+write latency is 1.9–2.4 ms and its p99 4.2–17 ms; etcd's are 2.5–7.4 ms and 6.2–56 ms. A leader killed with
+`kill -9` is replaced and serving writes in 2.0 s at the median, 2.8 s at worst, over 50 trials.
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C["Client library<br/>(sessions, retries,<br/>leader discovery)"] -- TCP --> L
+
+    subgraph N1["Node (one event loop thread)"]
+        L["Raft core<br/>elections, replication,<br/>ReadIndex, leases"] --> LOG[("Raft log<br/>segments, group commit")]
+        L -- committed entries --> SM["State machine<br/>sessions: each write once"]
+        SM --> E["LSM engine<br/>memtable → SSTables,<br/>bloom filters, compaction"]
+        L -- snapshot --> E
+    end
+
+    L <-- AppendEntries,<br/>votes, snapshots --> N2["Node 2"]
+    L <--> N3["Node 3"]
+
+    N1 -. "time, randomness,<br/>disk, network" .-> ENV{{"Env"}}
+    ENV --> REAL["Real: files, TCP,<br/>wall clock, threads"]
+    ENV --> SIM["Simulator: virtual clock,<br/>lossy network, faulty disk,<br/>one seed replays everything"]
+```
+
+A request reaches the leader's event loop, which appends it to the Raft log and sends it to the followers.
+Once a majority has it on disk, the leader commits it, the state machine applies it to the engine, and the
+client gets its answer. Reads go through the same loop: the leader first confirms it still leads (ReadIndex)
+or that its lease holds. Nothing in the node touches a real clock, file or socket directly, so the same
+code runs as a server process ([`tars-server`](tars-server/)) or inside the simulator
+([`tars-sim`](tars-sim/)). The design behind each piece is recorded in [63 decision records](docs/adr/README.md).
 
 ## Build
 
@@ -220,7 +260,7 @@ checks that each rule catches a deliberate violation, so a rule that silently st
 | `tars-server` | `tars` command-line tools (3), checkpoint verification (7); server process, configuration, status endpoint, client commands, real-process fault tests (8) | 3, 7, 8 |
 | `tars-check` | Raft invariant checker (4); linearizability checker (5); history export for Porcupine (8) | 4–8 |
 | `tars-sim` | Engine simulator (1–3); cluster simulator, simulated network, fault plans (4); simulated clients (5); clocks, pauses, minimiser, command line (6); disk faults, convergence, coverage counters (7); history export (8) | 1–8 |
-| `tars-bench` | Engine benchmarks against RocksDB (3); cluster benchmarks | 3, 9 |
+| `tars-bench` | Engine benchmarks against RocksDB (3); open-loop cluster benchmarks against etcd, metrics, tuning experiments (9) | 3, 9 |
 
 ## Documents
 
@@ -230,4 +270,7 @@ checks that each rule catches a deliberate violation, so a rule that silently st
   cause, fix, lesson.
 - [`docs/results/`](docs/results/): the benchmark results on three cloud machines, against etcd and RocksDB.
 - [`docs/tuning/`](docs/tuning/): the tuning experiments, each measured before and after, with flame graphs.
+- [`docs/postmortems/`](docs/postmortems/): incidents from development, written up without blame.
+- [`docs/runbook.md`](docs/runbook.md): what to check and do when a cluster misbehaves.
+- [`docs/blog/`](docs/blog/): two longer stories, one about simulation and one about a disk.
 - Comments such as `// design 7.8` cite sections of the design document, which is kept outside this repository.
