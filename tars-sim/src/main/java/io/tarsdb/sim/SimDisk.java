@@ -378,14 +378,32 @@ public final class SimDisk implements Storage {
         public void write(byte[] data, int offset, int length) throws IOException {
             check();
             mutation("write " + path + " " + length);
+            put(inode.currentLength, data, offset, length);
+        }
+
+        @Override
+        public void writeAt(long position, byte[] data, int offset, int length) throws IOException {
+            check();
+            mutation("write " + path + " at " + position + " " + length);
+            if (position < 0 || position > Integer.MAX_VALUE - length) {
+                throw new IOException("write at " + position + " is outside a simulated file");
+            }
+            put((int) position, data, offset, length);
+        }
+
+        /** One pending write at {@code position}, and the current bytes as reads see them. */
+        private void put(int position, byte[] data, int offset, int length) {
             byte[] bytes = Arrays.copyOfRange(data, offset, offset + length);
-            FileOp op = new FileOp.Write(inode.currentLength, bytes);
-            inode.pending.add(op);
-            int newLength = inode.currentLength + length;
+            inode.pending.add(new FileOp.Write(position, bytes));
+            int newLength = Math.max(inode.currentLength, position + length);
             if (newLength > inode.current.length) {
                 inode.current = Arrays.copyOf(inode.current, Math.max(newLength, inode.current.length * 2));
             }
-            System.arraycopy(bytes, 0, inode.current, inode.currentLength, length);
+            if (position > inode.currentLength) {
+                // A gap reads as zeros; the array may still hold bytes from before a truncate.
+                Arrays.fill(inode.current, inode.currentLength, position, (byte) 0);
+            }
+            System.arraycopy(bytes, 0, inode.current, position, length);
             inode.currentLength = newLength;
         }
 

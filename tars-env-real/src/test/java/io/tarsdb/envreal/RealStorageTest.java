@@ -1,5 +1,6 @@
 package io.tarsdb.envreal;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -8,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.tarsdb.env.Storage;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import org.junit.jupiter.api.Test;
@@ -79,6 +81,23 @@ class RealStorageTest {
             file.truncate(3);
         }
         assertEquals("new", read(storage, "linked"));
+    }
+
+    /** Writes at a position go where they are told, also in a file reopened later (ADR 0060). */
+    @Test
+    void writesAtAPositionOverwriteInPlace() throws IOException {
+        Storage storage = new RealStorage(root);
+        try (Storage.WritableFile file = storage.create("log")) {
+            file.write(new byte[6]);
+            file.writeAt(1, new byte[] {9, 8, 7, 6}, 1, 2);
+            file.sync(false);
+        }
+        try (Storage.WritableFile file = storage.openAppend("log")) {
+            file.writeAt(4, new byte[] {5}, 0, 1);
+            file.write(new byte[] {4});
+            file.sync(false);
+        }
+        assertArrayEquals(new byte[] {0, 8, 7, 0, 5, 0, 4}, Files.readAllBytes(root.resolve("log")));
     }
 
     @Test

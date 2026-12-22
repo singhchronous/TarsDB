@@ -38,6 +38,11 @@ import java.util.function.Consumer;
  * #dropSegmentsBefore} to delete everything before it. Segments are only ever deleted from the front, oldest
  * first, so what remains is always a gap-free run (design 6.10, ADR 0026).
  *
+ * <p><b>Preallocation</b> (ADR 0060). With {@link LogOptions#preallocateBytes} set, the current segment is
+ * filled with zeros ahead of its records, and records are written over them. A flush then changes no file
+ * length, so the disk has only the data to write. The last segment may therefore end in zeros; an older one
+ * never does, because it is cut to its records before the next segment is created.
+ *
  * <p><b>Failure</b> (design 7.7). If a flush fails the log stops for good: no retry, because Linux may have
  * discarded the unwritten data and a second fsync could falsely succeed. The owner is told through {@link
  * Listener#onFailure} and must stop the node.
@@ -117,6 +122,7 @@ public final class DurableLog {
             Recovery recovery,
             long lastSegmentId,
             long lastSegmentSize,
+            long lastFileLength,
             int chain,
             long firstSegmentId) {
         this.background = background;
@@ -126,7 +132,8 @@ public final class DurableLog {
         this.segmentId = lastSegmentId;
         this.segmentSize = lastSegmentSize;
         this.chain = chain;
-        this.writer = new SegmentWriter(storage, options, lastSegmentId, firstSegmentId);
+        this.writer =
+                new SegmentWriter(storage, options, lastSegmentId, firstSegmentId, lastSegmentSize, lastFileLength);
         this.oldestKept = firstSegmentId;
     }
 
@@ -192,6 +199,7 @@ public final class DurableLog {
 
         long lastId = firstNeeded - 1; // so the next segment created is numbered firstNeeded
         long lastSize = 0;
+        long lastLength = 0; // the last segment's file length: past lastSize it holds only zeros
         int lastChain = 0;
         for (int i = 0; i < ids.size(); i++) {
             long id = ids.get(i);
@@ -201,9 +209,10 @@ public final class DurableLog {
 
             String badHeader = LogFormat.validateHeader(data, id);
             if (!badHeader.isEmpty()) {
-                if (isLast && data.length <= LogFormat.HEADER_BYTES) {
-                    // The crash hit while this segment was being created, before its header was flushed.
-                    // No record was ever written to it, so nothing in it was relied on (ADR 0023).
+                if (isLast && SegmentScanner.allZero(data, LogFormat.HEADER_BYTES)) {
+                    // The crash hit while this segment was being created, before its header was flushed; its
+                    // first zeros may have reached the disk (ADR 0060). No record was ever written to it, so
+                    // nothing in it was relied on (ADR 0023).
                     deleteSegments(storage, options, ids, i);
                     repairs.add("deleted half-created segment " + path + " (" + badHeader + ")");
                     break;
@@ -221,13 +230,26 @@ public final class DurableLog {
             switch (outcome) {
                 case SegmentScanner.Outcome.Clean clean -> {
                     lastSize = data.length;
+                    lastLength = data.length;
                     lastChain = clean.chain();
                 }
+                case SegmentScanner.Outcome.TornTail torn
+                when SegmentScanner.allZero(data, torn.validEnd()) -> {
+                    // Only zeros after the last record: space written in advance (ADR 0060), or a length that
+                    // reached the disk before its data. Either way the next record is written where the zeros
+                    // begin, and nothing needs repairing.
+                    lastSize = torn.validEnd();
+                    lastLength = data.length;
+                    lastChain = torn.chain();
+                }
                 case SegmentScanner.Outcome.TornTail torn -> {
+                    // Other bytes after the last record are cut off, or a later, shorter record could leave
+                    // some of them behind it.
                     truncate(storage, path, torn.validEnd());
                     repairs.add("truncated torn tail of " + path + " at byte " + torn.validEnd() + " (" + torn.reason()
                             + ", " + (data.length - torn.validEnd()) + " bytes dropped)");
                     lastSize = torn.validEnd();
+                    lastLength = torn.validEnd();
                     lastChain = torn.chain();
                 }
                 case SegmentScanner.Outcome.Corrupt corrupt -> {
@@ -241,6 +263,7 @@ public final class DurableLog {
                     truncate(storage, path, corrupt.position());
                     repairs.add("B13: truncated " + path + " at corrupt byte " + corrupt.position());
                     lastSize = corrupt.position();
+                    lastLength = corrupt.position();
                     lastChain = corrupt.chain();
                 }
             }
@@ -257,7 +280,8 @@ public final class DurableLog {
         }
         Recovery recovery = new Recovery(count[0], remaining, repairs);
         long first = remaining == 0 ? lastId + 1 : ids.getFirst(); // the oldest segment that still exists
-        return new DurableLog(storage, background, options, bugs, recovery, lastId, lastSize, lastChain, first);
+        return new DurableLog(
+                storage, background, options, bugs, recovery, lastId, lastSize, lastLength, lastChain, first);
     }
 
     /** Who to tell about durability and failure. Set it before the first {@link #append}. */
@@ -492,12 +516,22 @@ public final class DurableLog {
         private long segmentId;
         private long oldestSegment; // the oldest segment that still exists
         private WritableFile file; // null until the first write of this process
+        private long position; // where the next record goes in the current segment
+        private long zeroedEnd; // the current segment's length: from position to here it holds zeros
 
-        SegmentWriter(Storage storage, LogOptions options, long segmentId, long oldestSegment) {
+        SegmentWriter(
+                Storage storage,
+                LogOptions options,
+                long segmentId,
+                long oldestSegment,
+                long position,
+                long fileLength) {
             this.storage = storage;
             this.options = options;
             this.segmentId = segmentId;
             this.oldestSegment = oldestSegment;
+            this.position = position;
+            this.zeroedEnd = fileLength;
         }
 
         void write(List<Step> batch) throws IOException {
@@ -506,7 +540,7 @@ public final class DurableLog {
                 switch (step) {
                     case Step.StartSegment start -> startSegment(start);
                     case Step.WriteRecords records -> {
-                        currentFile().write(records.bytes());
+                        writeRecords(records.bytes());
                         wroteRecords = true;
                     }
                     case Step.DropBefore drop -> dropBefore(drop.segment());
@@ -514,6 +548,32 @@ public final class DurableLog {
             }
             if (wroteRecords) {
                 currentFile().sync(false); // data and file length: all an append needs (design 7.6)
+            }
+        }
+
+        /**
+         * Writes records at the current position. If they reach past the zeros, this flush grows the file
+         * anyway, so it also writes the next zeros: the following flushes then grow nothing (ADR 0060).
+         */
+        private void writeRecords(byte[] bytes) throws IOException {
+            WritableFile current = currentFile();
+            current.writeAt(position, bytes, 0, bytes.length);
+            position += bytes.length;
+            if (position > zeroedEnd) {
+                zeroedEnd = position;
+                zeroAhead(current);
+            }
+        }
+
+        /**
+         * Fills the segment with zeros from its end to {@code preallocateBytes} past the current position, but
+         * not past {@code segmentBytes}, where the next segment starts anyway.
+         */
+        private void zeroAhead(WritableFile current) throws IOException {
+            long target = Math.min(position + options.preallocateBytes(), options.segmentBytes());
+            if (target > zeroedEnd) {
+                current.writeAt(zeroedEnd, new byte[(int) (target - zeroedEnd)], 0, (int) (target - zeroedEnd));
+                zeroedEnd = target;
             }
         }
 
@@ -527,11 +587,16 @@ public final class DurableLog {
         }
 
         private void startSegment(Step.StartSegment start) throws IOException {
-            if (file != null) {
+            if (file != null || zeroedEnd > position) {
                 // Seal the old segment before the new one exists. Replay treats any damage in an older
-                // segment as corruption (design 7.8), which is only fair if older segments are fully flushed.
-                file.sync(false);
-                file.close();
+                // segment as corruption (design 7.8), which is only fair if older segments are fully flushed,
+                // and a zero tail too, so the zeros written in advance are cut off first (ADR 0060).
+                WritableFile old = currentFile();
+                if (zeroedEnd > position) {
+                    old.truncate(position);
+                }
+                old.sync(false);
+                old.close();
                 file = null;
             }
             // Design 7.3: write the header, flush the file, flush the directory, and only then rely on it.
@@ -539,6 +604,9 @@ public final class DurableLog {
             file = created;
             segmentId = start.id();
             created.write(start.header());
+            position = start.header().length;
+            zeroedEnd = position;
+            zeroAhead(created);
             created.sync(true);
             storage.syncDirectory(options.directory());
         }

@@ -41,6 +41,24 @@ class SimDiskTest {
         return both;
     }
 
+    /** A write at a position replaces bytes in place, a gap reads as zeros, and a crash keeps what was synced. */
+    @Test
+    void writesAtAPositionOverwriteAndFillGapsWithZeros() throws IOException {
+        SimDisk disk = disk(1);
+        try (Storage.WritableFile file = disk.create("f")) {
+            file.write(new byte[8]);
+            file.writeAt(2, A, 0, A.length); // over zeros, as the log writes records (ADR 0060)
+            file.truncate(4);
+            file.writeAt(6, B, 0, 2); // past the end: bytes 4 and 5 read as zeros again
+            file.sync(false);
+        }
+        disk.syncDirectory("");
+        byte[] expected = {0, 0, 1, 2, 0, 0, 5, 6};
+        assertArrayEquals(expected, read(disk, "f"));
+        disk.crash();
+        assertArrayEquals(expected, read(disk, "f"));
+    }
+
     @Test
     void syncedBytesSurviveAndUnsyncedBytesSurviveOnlyAsAPrefix() throws IOException {
         boolean sawNone = false;

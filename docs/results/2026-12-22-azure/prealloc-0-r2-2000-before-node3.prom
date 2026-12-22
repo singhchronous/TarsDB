@@ -1,0 +1,250 @@
+# HELP tars_raft_term The current Raft term.
+# TYPE tars_raft_term gauge
+tars_raft_term{node="3"} 1
+# HELP tars_raft_role 1 for the role this node has now, 0 for the others.
+# TYPE tars_raft_role gauge
+tars_raft_role{node="3",role="follower"} 1
+tars_raft_role{node="3",role="pre_candidate"} 0
+tars_raft_role{node="3",role="candidate"} 0
+tars_raft_role{node="3",role="leader"} 0
+# HELP tars_raft_commit_index Highest log index known committed.
+# TYPE tars_raft_commit_index gauge
+tars_raft_commit_index{node="3"} 25065
+# HELP tars_raft_applied_index Highest log index applied to the engine.
+# TYPE tars_raft_applied_index gauge
+tars_raft_applied_index{node="3"} 25065
+# HELP tars_raft_last_index Last index in this node's log.
+# TYPE tars_raft_last_index gauge
+tars_raft_last_index{node="3"} 25065
+# HELP tars_raft_snapshot_index Index of the latest snapshot mark.
+# TYPE tars_raft_snapshot_index gauge
+tars_raft_snapshot_index{node="3"} 0
+# HELP tars_raft_elections_started_total Times this node became a candidate.
+# TYPE tars_raft_elections_started_total counter
+tars_raft_elections_started_total{node="3"} 0
+# HELP tars_raft_leader_changes_total Times this node learned of a new leader.
+# TYPE tars_raft_leader_changes_total counter
+tars_raft_leader_changes_total{node="3"} 1
+# HELP tars_snapshot_installs_total Snapshots installed.
+# TYPE tars_snapshot_installs_total counter
+tars_snapshot_installs_total{node="3"} 0
+# HELP tars_snapshot_sent_total Snapshot transfers a follower confirmed.
+# TYPE tars_snapshot_sent_total counter
+tars_snapshot_sent_total{node="3"} 0
+# HELP tars_snapshot_checkpoints_total Checkpoints taken.
+# TYPE tars_snapshot_checkpoints_total counter
+tars_snapshot_checkpoints_total{node="3"} 0
+# HELP tars_log_records_total Records appended to the Raft log.
+# TYPE tars_log_records_total counter
+tars_log_records_total{node="3"} 25066
+# HELP tars_log_bytes_total Bytes appended to the Raft log.
+# TYPE tars_log_bytes_total counter
+tars_log_bytes_total{node="3"} 3868878
+# HELP tars_log_flushes_total Group-commit flushes finished.
+# TYPE tars_log_flushes_total counter
+tars_log_flushes_total{node="3"} 23978
+# HELP tars_log_flush_seconds Time of one flush: write, fsync and hand-offs.
+# TYPE tars_log_flush_seconds histogram
+tars_log_flush_seconds_bucket{node="3",le="0.00005"} 0
+tars_log_flush_seconds_bucket{node="3",le="0.0001"} 0
+tars_log_flush_seconds_bucket{node="3",le="0.00025"} 0
+tars_log_flush_seconds_bucket{node="3",le="0.0005"} 21528
+tars_log_flush_seconds_bucket{node="3",le="0.001"} 23356
+tars_log_flush_seconds_bucket{node="3",le="0.0025"} 23899
+tars_log_flush_seconds_bucket{node="3",le="0.005"} 23962
+tars_log_flush_seconds_bucket{node="3",le="0.01"} 23977
+tars_log_flush_seconds_bucket{node="3",le="0.025"} 23978
+tars_log_flush_seconds_bucket{node="3",le="0.05"} 23978
+tars_log_flush_seconds_bucket{node="3",le="0.1"} 23978
+tars_log_flush_seconds_bucket{node="3",le="0.25"} 23978
+tars_log_flush_seconds_bucket{node="3",le="0.5"} 23978
+tars_log_flush_seconds_bucket{node="3",le="1"} 23978
+tars_log_flush_seconds_bucket{node="3",le="2.5"} 23978
+tars_log_flush_seconds_bucket{node="3",le="5"} 23978
+tars_log_flush_seconds_bucket{node="3",le="10"} 23978
+tars_log_flush_seconds_bucket{node="3",le="+Inf"} 23978
+tars_log_flush_seconds_sum{node="3"} 9.676131666
+tars_log_flush_seconds_count{node="3"} 23978
+# HELP tars_log_records_per_flush Records one flush made durable (group commit).
+# TYPE tars_log_records_per_flush histogram
+tars_log_records_per_flush_bucket{node="3",le="1"} 23586
+tars_log_records_per_flush_bucket{node="3",le="2"} 23809
+tars_log_records_per_flush_bucket{node="3",le="4"} 23918
+tars_log_records_per_flush_bucket{node="3",le="8"} 23950
+tars_log_records_per_flush_bucket{node="3",le="16"} 23965
+tars_log_records_per_flush_bucket{node="3",le="32"} 23978
+tars_log_records_per_flush_bucket{node="3",le="64"} 23978
+tars_log_records_per_flush_bucket{node="3",le="128"} 23978
+tars_log_records_per_flush_bucket{node="3",le="256"} 23978
+tars_log_records_per_flush_bucket{node="3",le="512"} 23978
+tars_log_records_per_flush_bucket{node="3",le="1024"} 23978
+tars_log_records_per_flush_bucket{node="3",le="2048"} 23978
+tars_log_records_per_flush_bucket{node="3",le="4096"} 23978
+tars_log_records_per_flush_bucket{node="3",le="+Inf"} 23978
+tars_log_records_per_flush_sum{node="3"} 25066
+tars_log_records_per_flush_count{node="3"} 23978
+# HELP tars_log_segments Raft log segment files on disk.
+# TYPE tars_log_segments gauge
+tars_log_segments{node="3"} 1
+# HELP tars_engine_memtable_bytes Bytes in the active and frozen memtables.
+# TYPE tars_engine_memtable_bytes gauge
+tars_engine_memtable_bytes{node="3"} 8485294
+# HELP tars_engine_level_files SSTables in each level.
+# TYPE tars_engine_level_files gauge
+tars_engine_level_files{node="3",level="0"} 0
+tars_engine_level_files{node="3",level="1"} 0
+tars_engine_level_files{node="3",level="2"} 0
+tars_engine_level_files{node="3",level="3"} 0
+tars_engine_level_files{node="3",level="4"} 0
+tars_engine_level_files{node="3",level="5"} 0
+tars_engine_level_files{node="3",level="6"} 0
+# HELP tars_engine_level_bytes Bytes of SSTables in each level.
+# TYPE tars_engine_level_bytes gauge
+tars_engine_level_bytes{node="3",level="0"} 0
+tars_engine_level_bytes{node="3",level="1"} 0
+tars_engine_level_bytes{node="3",level="2"} 0
+tars_engine_level_bytes{node="3",level="3"} 0
+tars_engine_level_bytes{node="3",level="4"} 0
+tars_engine_level_bytes{node="3",level="5"} 0
+tars_engine_level_bytes{node="3",level="6"} 0
+# HELP tars_engine_flushes_total Memtables flushed to SSTables.
+# TYPE tars_engine_flushes_total counter
+tars_engine_flushes_total{node="3"} 0
+# HELP tars_engine_compactions_total Compactions finished.
+# TYPE tars_engine_compactions_total counter
+tars_engine_compactions_total{node="3"} 0
+# HELP tars_engine_user_bytes_total Bytes of keys and values written by users.
+# TYPE tars_engine_user_bytes_total counter
+tars_engine_user_bytes_total{node="3"} 3677038
+# HELP tars_engine_flush_bytes_total Bytes written by flushes.
+# TYPE tars_engine_flush_bytes_total counter
+tars_engine_flush_bytes_total{node="3"} 0
+# HELP tars_engine_compaction_read_bytes_total Bytes read by compaction.
+# TYPE tars_engine_compaction_read_bytes_total counter
+tars_engine_compaction_read_bytes_total{node="3"} 0
+# HELP tars_engine_compaction_written_bytes_total Bytes written by compaction.
+# TYPE tars_engine_compaction_written_bytes_total counter
+tars_engine_compaction_written_bytes_total{node="3"} 0
+# HELP tars_engine_write_stall 1 for the engine's write-stall state now (design 6.11).
+# TYPE tars_engine_write_stall gauge
+tars_engine_write_stall{node="3",state="none"} 1
+tars_engine_write_stall{node="3",state="slowdown"} 0
+tars_engine_write_stall{node="3",state="stop"} 0
+# HELP tars_engine_point_reads_total Point reads served.
+# TYPE tars_engine_point_reads_total counter
+tars_engine_point_reads_total{node="3"} 0
+# HELP tars_engine_files_checked_total SSTables consulted by point reads.
+# TYPE tars_engine_files_checked_total counter
+tars_engine_files_checked_total{node="3"} 0
+# HELP tars_engine_filter_negatives_total SSTables a bloom filter ruled out without a block read.
+# TYPE tars_engine_filter_negatives_total counter
+tars_engine_filter_negatives_total{node="3"} 0
+# HELP tars_engine_block_cache_hits_total Data blocks found in the cache.
+# TYPE tars_engine_block_cache_hits_total counter
+tars_engine_block_cache_hits_total{node="3"} 0
+# HELP tars_engine_block_cache_misses_total Data blocks read from disk.
+# TYPE tars_engine_block_cache_misses_total counter
+tars_engine_block_cache_misses_total{node="3"} 0
+# HELP tars_requests_total Client requests answered, by operation and result.
+# TYPE tars_requests_total counter
+tars_requests_total{node="3",op="register",result="not_leader"} 16
+# HELP tars_request_seconds Time from a request's arrival to its answer.
+# TYPE tars_request_seconds histogram
+tars_request_seconds_bucket{node="3",op="register",le="0.00005"} 11
+tars_request_seconds_bucket{node="3",op="register",le="0.0001"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.00025"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.0005"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.001"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.0025"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.005"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.01"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.025"} 15
+tars_request_seconds_bucket{node="3",op="register",le="0.05"} 16
+tars_request_seconds_bucket{node="3",op="register",le="0.1"} 16
+tars_request_seconds_bucket{node="3",op="register",le="0.25"} 16
+tars_request_seconds_bucket{node="3",op="register",le="0.5"} 16
+tars_request_seconds_bucket{node="3",op="register",le="1"} 16
+tars_request_seconds_bucket{node="3",op="register",le="2.5"} 16
+tars_request_seconds_bucket{node="3",op="register",le="5"} 16
+tars_request_seconds_bucket{node="3",op="register",le="10"} 16
+tars_request_seconds_bucket{node="3",op="register",le="+Inf"} 16
+tars_request_seconds_sum{node="3",op="register"} 0.039520553
+tars_request_seconds_count{node="3",op="register"} 16
+# HELP tars_read_wait_seconds Time a read waited for the leader's check, by mode.
+# TYPE tars_read_wait_seconds histogram
+# HELP tars_duplicates_suppressed_total Retried writes answered without applying again.
+# TYPE tars_duplicates_suppressed_total counter
+tars_duplicates_suppressed_total{node="3"} 0
+# HELP tars_sessions Client sessions held.
+# TYPE tars_sessions gauge
+tars_sessions{node="3"} 64
+# HELP tars_net_sent_total Frames written to each peer.
+# TYPE tars_net_sent_total counter
+tars_net_sent_total{node="3",peer="1"} 0
+tars_net_sent_total{node="3",peer="2"} 25348
+# HELP tars_net_sent_bytes_total Bytes of frames written to each peer.
+# TYPE tars_net_sent_bytes_total counter
+tars_net_sent_bytes_total{node="3",peer="1"} 0
+tars_net_sent_bytes_total{node="3",peer="2"} 453679
+# HELP tars_net_received_total Frames received from each peer.
+# TYPE tars_net_received_total counter
+tars_net_received_total{node="3",peer="1"} 0
+tars_net_received_total{node="3",peer="2"} 25348
+# HELP tars_net_dropped_total Frames dropped from a full outbox, per peer (design 11.2).
+# TYPE tars_net_dropped_total counter
+tars_net_dropped_total{node="3",peer="1"} 0
+tars_net_dropped_total{node="3",peer="2"} 0
+# HELP tars_net_connects_total Connections made to each peer; above 1, reconnects.
+# TYPE tars_net_connects_total counter
+tars_net_connects_total{node="3",peer="1"} 1
+tars_net_connects_total{node="3",peer="2"} 1
+# HELP tars_net_queued Frames waiting in each peer's outbox now.
+# TYPE tars_net_queued gauge
+tars_net_queued{node="3",peer="1"} 0
+tars_net_queued{node="3",peer="2"} 0
+# HELP tars_net_client_connections Client connections open now.
+# TYPE tars_net_client_connections gauge
+tars_net_client_connections{node="3"} 0
+# HELP tars_jvm_gc_seconds Duration of each collection, by collector. For G1 and ZGC the 'Pauses' and 'Young' collectors stop the application; concurrent cycles do not.
+# TYPE tars_jvm_gc_seconds histogram
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.00005"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.0001"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.00025"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.0005"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.001"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.0025"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.005"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.01"} 0
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.025"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.05"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.1"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.25"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="0.5"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="1"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="2.5"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="5"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="10"} 1
+tars_jvm_gc_seconds_bucket{node="3",collector="G1 Young Generation",le="+Inf"} 1
+tars_jvm_gc_seconds_sum{node="3",collector="G1 Young Generation"} 0.023
+tars_jvm_gc_seconds_count{node="3",collector="G1 Young Generation"} 1
+# HELP tars_jvm_memory_used_bytes Memory in use: heap, and non-heap (code, metadata).
+# TYPE tars_jvm_memory_used_bytes gauge
+tars_jvm_memory_used_bytes{node="3",area="heap"} 68486792
+tars_jvm_memory_used_bytes{node="3",area="nonheap"} 16486400
+# HELP tars_jvm_heap_max_bytes Largest heap the JVM may grow to.
+# TYPE tars_jvm_heap_max_bytes gauge
+tars_jvm_heap_max_bytes{node="3"} 2147483648
+# HELP tars_jvm_buffer_bytes Off-heap buffers in use: direct and memory-mapped.
+# TYPE tars_jvm_buffer_bytes gauge
+tars_jvm_buffer_bytes{node="3",pool="mapped"} 0
+tars_jvm_buffer_bytes{node="3",pool="direct"} 0
+tars_jvm_buffer_bytes{node="3",pool="mapped - 'non-volatile memory'"} 0
+# HELP tars_jvm_allocated_bytes_total Bytes allocated on the heap by all threads since the process started.
+# TYPE tars_jvm_allocated_bytes_total counter
+tars_jvm_allocated_bytes_total{node="3"} 151422056
+# HELP tars_jvm_threads Platform threads alive (virtual threads are not counted).
+# TYPE tars_jvm_threads gauge
+tars_jvm_threads{node="3"} 18
+# HELP tars_process_cpu_seconds_total Processor time used by this process.
+# TYPE tars_process_cpu_seconds_total counter
+tars_process_cpu_seconds_total{node="3"} 10.88

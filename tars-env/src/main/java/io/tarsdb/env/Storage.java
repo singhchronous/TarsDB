@@ -36,7 +36,8 @@ import java.util.List;
 public interface Storage {
 
     /**
-     * Creates a new, empty file and opens it for appending.
+     * Creates a new, empty file and opens it for writing: appending, or at a position with {@link
+     * WritableFile#writeAt}.
      *
      * @throws IOException if the file already exists or its directory does not
      */
@@ -111,6 +112,14 @@ public interface Storage {
         default void write(byte[] data) throws IOException {
             write(data, 0, data.length);
         }
+
+        /**
+         * Writes {@code length} bytes of {@code data} from {@code offset} at byte {@code position} of the file,
+         * over what is there and growing the file if they reach past its end. Not durable until {@link #sync}.
+         * The log writes records over zeros it wrote earlier, so a flush need not record a new file length
+         * (ADR 0060).
+         */
+        void writeAt(long position, byte[] data, int offset, int length) throws IOException;
 
         /**
          * Waits until everything written so far is on stable storage: Java's {@code FileChannel.force}, the

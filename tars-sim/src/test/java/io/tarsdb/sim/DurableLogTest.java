@@ -24,6 +24,9 @@ class DurableLogTest {
 
     private static final LogOptions OPTIONS = new LogOptions("log", ".wal", 120, 1 << 16);
 
+    /** The same with zeros written ahead of the records (ADR 0060): part of a segment, up to its end. */
+    private static final LogOptions PREALLOCATED = OPTIONS.withPreallocateBytes(64);
+
     /** One simulated process: a kernel and a task runner on a shared disk. */
     private static final class Process {
         final SimKernel kernel;
@@ -31,11 +34,17 @@ class DurableLogTest {
         final List<Long> durableTickets = new ArrayList<>();
         final List<Exception> failures = new ArrayList<>();
         final List<Bytes> replayed = new ArrayList<>();
+        final LogOptions options;
         DurableLog log;
 
         Process(long seed, Trace trace) {
+            this(seed, trace, OPTIONS);
+        }
+
+        Process(long seed, Trace trace, LogOptions options) {
             kernel = new SimKernel(0, trace);
             tasks = new SimTaskRunner(kernel, new SplitMix64(seed), 1_000, 500_000);
+            this.options = options;
         }
 
         DurableLog open(SimDisk disk, PlantedBugs bugs) throws IOException {
@@ -43,7 +52,7 @@ class DurableLogTest {
         }
 
         DurableLog open(SimDisk disk, PlantedBugs bugs, long firstNeeded) throws IOException {
-            log = DurableLog.open(disk, tasks, OPTIONS, bugs, firstNeeded, record -> replayed.add(record.payload()));
+            log = DurableLog.open(disk, tasks, options, bugs, firstNeeded, record -> replayed.add(record.payload()));
             log.setListener(new DurableLog.Listener() {
                 @Override
                 public void onDurable(long ticket) {
@@ -88,9 +97,18 @@ class DurableLogTest {
 
     @Test
     void segmentsRollAndReplayInOrder() throws IOException {
+        segmentsRollAndReplayInOrder(OPTIONS);
+    }
+
+    @Test
+    void segmentsRollAndReplayInOrderWithPreallocation() throws IOException {
+        segmentsRollAndReplayInOrder(PREALLOCATED);
+    }
+
+    private static void segmentsRollAndReplayInOrder(LogOptions options) throws IOException {
         Trace trace = new Trace();
         SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
-        Process first = new Process(1, trace);
+        Process first = new Process(1, trace, options);
         DurableLog log = first.open(disk, PlantedBugs.none());
         for (int i = 0; i < 40; i++) {
             int index = i;
@@ -100,10 +118,52 @@ class DurableLogTest {
         assertTrue(disk.list("log").size() > 5, "segments should roll: " + disk.list("log"));
         disk.crash(); // everything was flushed, so nothing is lost
 
-        Process second = new Process(2, trace);
+        Process second = new Process(2, trace, options);
         DurableLog reopened = second.open(disk, PlantedBugs.none());
         assertEquals(payloads(40), second.replayed);
-        assertEquals(List.of(), reopened.recovery().repairs());
+        assertEquals(List.of(), reopened.recovery().repairs()); // a zero tail is not a repair (ADR 0060)
+    }
+
+    /**
+     * With preallocation, the current segment holds zeros past its records and later records are written over
+     * them; every older segment is cut to its records before the next one is created (ADR 0060).
+     */
+    @Test
+    void preallocatedZerosStayOnlyInTheLastSegment() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process first = new Process(1, trace, OPTIONS.withPreallocateBytes(1 << 10));
+        DurableLog log = first.open(disk, PlantedBugs.none());
+        for (int i = 0; i < 40; i++) {
+            int index = i;
+            first.kernel.schedule(i * 10_000L, "append", () -> log.append(new LogRecord(1, payload(index))));
+        }
+        first.kernel.runUntilIdle();
+        List<String> names = disk.list("log");
+        for (String name : names.subList(0, names.size() - 1)) {
+            byte[] bytes = read(disk, "log/" + name);
+            assertTrue(bytes[bytes.length - 1] != 0, name + " should end with its last record");
+        }
+        assertEquals(120, disk.size("log/" + names.getLast()), "the last segment is zero-filled to its full size");
+
+        disk.crash();
+        Process second = new Process(2, trace, OPTIONS.withPreallocateBytes(1 << 10));
+        DurableLog reopened = second.open(disk, PlantedBugs.none());
+        assertEquals(payloads(40), second.replayed);
+        reopened.append(new LogRecord(1, payload(40))); // written where the zeros begin
+        second.kernel.runUntilIdle();
+        disk.crash();
+        Process third = new Process(3, trace);
+        third.open(disk, PlantedBugs.none()); // and readable without preallocation
+        assertEquals(payloads(41), third.replayed);
+    }
+
+    private static byte[] read(SimDisk disk, String path) throws IOException {
+        try (Storage.ReadableFile file = disk.openRead(path)) {
+            byte[] bytes = new byte[(int) file.size()];
+            file.read(0, bytes, 0, bytes.length);
+            return bytes;
+        }
     }
 
     /**
@@ -113,13 +173,23 @@ class DurableLogTest {
      */
     @Test
     void crashAtEveryDiskOperationRecoversAPrefixWithEveryDurableRecord() throws IOException {
+        crashAtEveryDiskOperation(OPTIONS);
+    }
+
+    /** The same with zeros written ahead, which adds the writes of zeros and the cutting of older segments. */
+    @Test
+    void crashAtEveryDiskOperationWithPreallocation() throws IOException {
+        crashAtEveryDiskOperation(PREALLOCATED);
+    }
+
+    private static void crashAtEveryDiskOperation(LogOptions options) throws IOException {
         int records = 30;
         int checked = 0;
         for (long seed = 1; seed <= 20; seed++) {
             for (int crashAt = 1; ; crashAt++) {
                 Trace trace = new Trace();
                 SimDisk disk = new SimDisk(new SplitMix64(seed), new SimDisk.Faults(0.5, 0), trace);
-                Process before = new Process(seed, trace);
+                Process before = new Process(seed, trace, options);
                 DurableLog log = before.open(disk, PlantedBugs.none());
                 for (int i = 0; i < records; i++) {
                     int index = i;
@@ -135,7 +205,7 @@ class DurableLogTest {
                 long durable = before.durableTickets.isEmpty() ? 0 : before.durableTickets.getLast();
                 disk.crash();
 
-                Process after = new Process(seed + 1000, trace);
+                Process after = new Process(seed + 1000, trace, options);
                 after.open(disk, PlantedBugs.none());
                 List<Bytes> back = after.replayed;
                 assertTrue(back.size() >= durable, "seed " + seed + ", crash " + crashAt + ": lost durable records");
@@ -236,7 +306,31 @@ class DurableLogTest {
         assertEquals(payloads(40), process.replayed);
         assertEquals(1, log.recovery().repairs().size());
         assertFalse(disk.exists(path));
+        appendOneMore(process, log, disk, trace);
+    }
 
+    /** A crash after the header's zeros were flushed but not the header (ADR 0060). */
+    @Test
+    void aHalfCreatedLastSegmentOfZerosIsDeleted() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = diskWithSegments(trace);
+        long next = disk.list("log").size() + 1;
+        String path = "log/" + String.valueOf(1_000_000 + next).substring(1) + ".wal";
+        Storage.WritableFile half = disk.create(path);
+        half.write(new byte[96]);
+        half.sync(false);
+        disk.syncDirectory("log");
+
+        Process process = new Process(2, trace);
+        DurableLog log = process.open(disk, PlantedBugs.none());
+        assertEquals(payloads(40), process.replayed);
+        assertEquals(1, log.recovery().repairs().size());
+        assertFalse(disk.exists(path));
+        appendOneMore(process, log, disk, trace);
+    }
+
+    /** Appends record 40, crashes, and checks that all 41 come back. */
+    private static void appendOneMore(Process process, DurableLog log, SimDisk disk, Trace trace) throws IOException {
         log.append(new LogRecord(1, payload(40)));
         process.kernel.runUntilIdle();
         disk.crash();

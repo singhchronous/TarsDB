@@ -4,11 +4,13 @@
 #
 #   node.sh install                 Java, etcd, jq; data folder on the machine's local SSD
 #   node.sh machine N               processor, memory, disks and a 4 KiB synchronous-write test
-#   node.sh tars-start N | tars-stop | tars-kill | etcd-start N | etcd-stop
-#   node.sh suite tars|failover|etcd|engine     (tars, failover and etcd from node 3; engine from node 1)
+#   node.sh tars-start N [PREALLOCATE] | tars-stop | tars-kill | etcd-start N | etcd-stop
+#   node.sh disk                    this machine's local-SSD line of /proc/diskstats
+#   node.sh suite tars|failover|etcd|tail|prealloc|engine  (all from node 3 but engine, from node 1)
 #
 # Settings come from ~/tarsdb/bench.env, written by bench.sh: RATES, WARMUP, DURATION, MIXES, TRIALS,
-# ENGINE_ARGS, NOTE.
+# ENGINE_ARGS, TAIL_RATES, PREALLOC_RATES, PREALLOC_ROUNDS, NOTE. Every node and the generator write a GC log with wall-clock times to
+# ~/results, for lining pauses up with slow requests (ADR 0059).
 set -euo pipefail
 
 home="$HOME/tarsdb"
@@ -83,7 +85,10 @@ listen.peer=7001
 listen.client=7101
 listen.metrics=7201
 CONF
-  setsid nohup java "-Xms$heap" "-Xmx$heap" -jar "$home/tars.jar" server --config "$home/node.conf" \
+  # ADR 0060: bytes of zeros the Raft log keeps ahead of its records; the node's default when not given
+  [[ -n "${2:-}" ]] && echo "raft.preallocateBytes=$2" >> "$home/node.conf"
+  setsid nohup java "-Xms$heap" "-Xmx$heap" "-Xlog:gc:file=$results/gc-node$n-%p.log:time,uptime" \
+    -jar "$home/tars.jar" server --config "$home/node.conf" \
     >> "$home/logs/tars.log" 2>&1 < /dev/null &
   echo $! > "$home/tars.pid"
 }
@@ -194,7 +199,36 @@ etcd_leader_off_3() {
 
 # ---- Suites, run from node 3 (engine: node 1) ----
 
-bench() { java -Xmx2g --enable-native-access=ALL-UNNAMED -jar "$home/tars-bench.jar" "$@"; }
+bench() {
+  java -Xmx2g --enable-native-access=ALL-UNNAMED "-Xlog:gc:file=$results/gc-generator-%p.log:time,uptime" \
+    -jar "$home/tars-bench.jar" "$@"
+}
+
+# Every half second, the counters that could explain a slow moment, from every node: memtable flushes,
+# compactions, write stalls, log fsyncs and GC. One line each: epoch milliseconds, node, metric line.
+sample() {
+  local i ts
+  while true; do
+    ts="$(date +%s%3N)"
+    for i in 1 2 3; do
+      curl -sf -m 1 "http://$(ip "$i"):7201/metrics" \
+        | grep -E '^tars_(engine_(flushes_total|compactions_total|write_stall|memtable_bytes)|log_flush_seconds_(sum|count)|log_flushes_total|jvm_gc_seconds_(sum|count))' \
+        | sed "s/^/$ts node$i /" || true
+    done
+    sleep 0.5
+  done
+}
+
+scrape() { local i; for i in 1 2 3; do curl -sf -m 2 "http://$(ip "$i"):7201/metrics" > "$results/$1-node$i.prom" || true; done; }
+
+# Completed writes and the rest of /proc/diskstats for the device holding the data folder: how many disk
+# operations each fsync costs (ADR 0059, 0060).
+disk() {
+  local dev
+  dev="$(basename "$(df --output=source "$data" | tail -1)")"
+  awk -v d="$dev" '$3 == d' /proc/diskstats
+}
+disks() { local i; for i in 1 2 3; do on "$i" disk > "$results/$1-node$i.disk" || true; done; }
 
 suite() {
   mkdir -p "$results"
@@ -238,6 +272,51 @@ suite() {
       done
       for i in 1 2 3; do on "$i" etcd-stop; done
       ;;
+    tail)
+      # The write tail, one rate at a time, with everything needed to see what slow writes coincide with.
+      client_conf
+      for i in 1 2 3; do on "$i" "tars-stop; rm -rf $data/tars"; done
+      for i in 1 2 3; do on "$i" tars-start "$i"; done
+      tars_wait
+      sample > "$results/tail-samples.txt" 2>/dev/null &
+      local sampler=$!
+      for rate in $TAIL_RATES; do
+        tars_leader_off_3
+        log "TarsDB write tail at $rate per second"
+        scrape "tail-$rate-before"
+        bench cluster --target tars --config "$home/client.conf" --mix write --rates "$rate" \
+          --warmup "$WARMUP" --duration "$DURATION" --note "$NOTE; leader node $(tars_leader)" \
+          --slow-ms 10 --slow-out "$results/tail-$rate-slow.csv" --out "$results/tail-$rate.md"
+        scrape "tail-$rate-after"
+      done
+      kill "$sampler" 2>/dev/null || true
+      for i in 1 2 3; do on "$i" tars-stop; done
+      ;;
+    prealloc)
+      # ADR 0060: the same write sweep with the Raft log's zeros ahead off (0) and on (65536), in turn, on a
+      # fresh cluster each time, counting each node's fsyncs and disk writes around every rate.
+      client_conf
+      local round setting
+      for round in $(seq 1 "$PREALLOC_ROUNDS"); do
+        for setting in 0 65536; do
+          for i in 1 2 3; do on "$i" "tars-stop; rm -rf $data/tars"; done
+          for i in 1 2 3; do on "$i" tars-start "$i" "$setting"; done
+          tars_wait
+          for rate in $PREALLOC_RATES; do
+            tars_leader_off_3
+            local name="prealloc-$setting-r$round-$rate"
+            log "TarsDB writes at $rate per second, raft.preallocateBytes=$setting, round $round"
+            scrape "$name-before"; disks "$name-before"
+            bench cluster --target tars --config "$home/client.conf" --mix write --rates "$rate" \
+              --warmup "$WARMUP" --duration "$DURATION" \
+              --note "$NOTE; raft.preallocateBytes=$setting; round $round; leader node $(tars_leader)" \
+              --out "$results/$name.md"
+            scrape "$name-after"; disks "$name-after"
+          done
+          for i in 1 2 3; do on "$i" tars-stop; done
+        done
+      done
+      ;;
     engine)
       rm -rf "$data/engine"
       log "engines, TarsDB against RocksDB, on this machine's local SSD"
@@ -245,14 +324,15 @@ suite() {
       bench engine --dir "$data/engine" $ENGINE_ARGS --out "$results/engine.md"
       rm -rf "$data/engine"
       ;;
-    *) echo "suite: tars, failover, etcd or engine" >&2; exit 2 ;;
+    *) echo "suite: tars, failover, etcd, tail, prealloc or engine" >&2; exit 2 ;;
   esac
 }
 
 case "${1:-}" in
   install) install ;;
   machine) machine "$2" ;;
-  tars-start) tars_start "$2" ;;
+  tars-start) tars_start "$2" "${3:-}" ;;
+  disk) disk ;;
   tars-stop) tars_signal TERM ;;
   tars-kill) tars_signal KILL ;;
   etcd-start) etcd_start "$2" ;;

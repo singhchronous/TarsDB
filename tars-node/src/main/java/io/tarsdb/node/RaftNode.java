@@ -86,6 +86,8 @@ public final class RaftNode implements DurableLog.Listener {
      * @param logSegmentBytes size at which the Raft log starts a new segment (design 11.6: {@code
      *     raft.segmentBytes})
      * @param snapshotChunkBytes most bytes of snapshot data per InstallSnapshot (design 10.4)
+     * @param logPreallocateBytes how far ahead of its records the Raft log fills its segment with zeros, so a
+     *     flush need not make a new file length durable; 0 for never (ADR 0060: {@code raft.preallocateBytes})
      */
     public record Options(
             RaftOptions raft,
@@ -93,18 +95,19 @@ public final class RaftNode implements DurableLog.Listener {
             int maxSessions,
             long logRetention,
             long logSegmentBytes,
-            int snapshotChunkBytes) {
+            int snapshotChunkBytes,
+            int logPreallocateBytes) {
 
         public Options {
             if (engine.writeAheadLog()) {
                 throw new IllegalArgumentException("under Raft the engine's own log is off (design 6.4)");
             }
-            if (logRetention < 0 || snapshotChunkBytes < 1) {
+            if (logRetention < 0 || snapshotChunkBytes < 1 || logPreallocateBytes < 0) {
                 throw new IllegalArgumentException("impossible snapshot options");
             }
         }
 
-        /** The design's defaults (design 10.2, 10.4, 11.6). */
+        /** The design's defaults (design 10.2, 10.4, 11.6), with 64 KiB of zeros ahead in the log (ADR 0060). */
         public static Options defaults() {
             return new Options(
                     RaftOptions.defaults(),
@@ -112,17 +115,20 @@ public final class RaftNode implements DurableLog.Listener {
                     StateMachine.MAX_SESSIONS,
                     100_000,
                     64L << 20,
-                    1 << 20);
+                    1 << 20,
+                    64 << 10);
         }
 
         /** The same options with another Raft timing. */
         public Options withRaft(RaftOptions other) {
-            return new Options(other, engine, maxSessions, logRetention, logSegmentBytes, snapshotChunkBytes);
+            return new Options(
+                    other, engine, maxSessions, logRetention, logSegmentBytes, snapshotChunkBytes, logPreallocateBytes);
         }
 
         /** The same options with another log retention. */
         public Options withLogRetention(long entries) {
-            return new Options(raft, engine, maxSessions, entries, logSegmentBytes, snapshotChunkBytes);
+            return new Options(
+                    raft, engine, maxSessions, entries, logSegmentBytes, snapshotChunkBytes, logPreallocateBytes);
         }
     }
 
@@ -288,7 +294,8 @@ public final class RaftNode implements DurableLog.Listener {
         LsmEngine engine = LsmEngine.open(storage, env.background(), options.engine(), bugs);
         StateMachine stateMachine = StateMachine.open(engine, options.maxSessions(), bugs);
         RaftRecords.Replay replay = new RaftRecords.Replay();
-        LogOptions logOptions = new LogOptions(LOG_DIRECTORY, LOG_SUFFIX, options.logSegmentBytes(), 4 << 20);
+        LogOptions logOptions = new LogOptions(
+                LOG_DIRECTORY, LOG_SUFFIX, options.logSegmentBytes(), 4 << 20, options.logPreallocateBytes());
         DurableLog log = DurableLog.open(
                 storage, env.background(), logOptions, bugs, oldestSegment(storage, logOptions), replay::accept);
         RaftRecords.Recovered recovered = replay.result();

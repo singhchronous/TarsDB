@@ -1,0 +1,2 @@
+[2026-12-22T12:22:49.238+0000][0.005s] Using G1
+[2026-12-22T12:22:49.552+0000][0.319s] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 17M->8M(252M) 7.430ms

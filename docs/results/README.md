@@ -10,8 +10,13 @@ version, flags and data size beside it (design 15.1).
 - **Three-node cluster, every write on disk on a majority before it is acknowledged.** Up to 8,000 writes a
   second TarsDB's median stays at 1.2–3.3 ms, as low as or lower than etcd's on the same machines; at 16,000
   a second both are saturated.
-- **TarsDB's write tail is its weakness:** from 2,000 writes a second its p99 sits at 27–33 ms, where
-  etcd's is 6–11 ms up to 4,000. The cause is not yet known (see [Open findings](#open-findings)).
+- **TarsDB's write tail was its weakness, and is now fixed:** in the tables below, from 2,000 writes a second
+  its p99 sits at 27–33 ms, where etcd's is 6–11 ms up to 4,000. The cause was the disk's cap of 4,000
+  operations a second, reached at 1,333 fsyncs because each append that grew the log cost three disk writes
+  ([ADR 0059](../adr/0059-write-tail-investigation.md)). With log segments filled with zeros in advance
+  ([ADR 0060](../adr/0060-preallocated-log-segments.md)) an fsync costs one disk write, and write p99 is
+  5–6 ms at 2,000 and 3,000 writes a second, 9–11 ms at 4,000 ([tuning write-up 4](../tuning/4-preallocated-log.md)).
+  The tables below were measured before that change and have not been re-run.
 - **Reads hold up further.** At 16,000 linearizable reads a second TarsDB answers at a 2.6 ms median and
   23 ms p99; etcd is past saturation there, with a third of its reads timing out.
 - **Failover:** a median of 1.6 s and a maximum of 2.9 s from killing the leader to the first successful
@@ -172,10 +177,15 @@ absolute numbers are not comparable with this page.
 
 ## Open findings
 
-1. **TarsDB's write p99 of 27–33 ms from 2,000 writes a second.** The engine alone shows a similar p99 on
-   writes (27 ms, against RocksDB's 20 ms), which points at the storage engine (a flush or compaction holding
-   up writes on two processors) rather than replication, but that is a hypothesis to test with a profile on
-   these machines.
+1. **TarsDB's write p99 of 27–33 ms from 2,000 writes a second: found.** Not garbage collection and not
+   memtable flushes (3% of slow writes overlap either). Each node's log fsync rate stops at 1,333 a second,
+   and there about 1% of fsyncs take 10–25 ms. These machines' local SSD allows 4,000 operations a second,
+   and an append that grows the log file costs three disk writes per fsync (measured on ext4: 6,002 writes
+   for 2,000 fsyncs; a file written to full size in advance needs 4,000). The investigation, its tools and
+   data (`tail-*` files) are in [ADR 0059](../adr/0059-write-tail-investigation.md). **Fixed** by
+   [ADR 0060](../adr/0060-preallocated-log-segments.md): 1.01 disk writes per fsync, and write p99 at 2,000
+   writes a second 28 → 5–6 ms ([tuning write-up 4](../tuning/4-preallocated-log.md), `prealloc-*` files). The
+   p99.9 (15–60 ms) did not improve; GC pauses are the first suspect, not yet tested.
 2. **2.77 files examined per read.** A TarsDB read looks in almost three sorted tables before it finds the
    key, where RocksDB reads about one block. Why RocksDB consults fewer tables is not yet established; this
    is the first place to look for the read gap.

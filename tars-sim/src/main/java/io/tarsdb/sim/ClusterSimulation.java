@@ -77,7 +77,8 @@ public final class ClusterSimulation {
             100,
             64,
             4096,
-            1024);
+            1024,
+            512);
 
     /** How likely each fsync fails while a {@code sync-fail} fault lasts. */
     public static final double SYNC_FAILURE_PROBABILITY = 0.2;
@@ -431,7 +432,8 @@ public final class ClusterSimulation {
                 NODE.maxSessions(),
                 shortLogs ? retention : RaftNode.Options.defaults().logRetention(),
                 1024L << snapshots.nextInt(4),
-                512 << snapshots.nextInt(4));
+                512 << snapshots.nextInt(4),
+                snapshots.chance(0.5) ? 256 << snapshots.nextInt(4) : 0); // ADR 0060: zeros ahead, or none
         this.network = new SimNetwork(
                 kernel, root.fork("network"), lan ? SimNetwork.Settings.lan() : SimNetwork.Settings.defaults());
         network.setObserver(this::observe);

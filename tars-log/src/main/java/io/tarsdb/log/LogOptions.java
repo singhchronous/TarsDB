@@ -12,12 +12,26 @@ import java.util.OptionalLong;
  *     (design 11.6); the simulator uses a few hundred bytes so segments roll constantly.
  * @param maxPayloadBytes the largest payload {@link DurableLog#append} accepts. A length field claiming more
  *     than this was never written by us, so replay treats it as corruption.
+ * @param preallocateBytes how far ahead of its records the current segment is filled with zeros, so that
+ *     records are written over bytes the file already has and a flush need not make a new file length durable
+ *     (ADR 0060). 0 turns this off: every flush then grows the file.
  */
-public record LogOptions(String directory, String fileSuffix, long segmentBytes, int maxPayloadBytes) {
+public record LogOptions(
+        String directory, String fileSuffix, long segmentBytes, int maxPayloadBytes, int preallocateBytes) {
 
-    /** Production defaults (design 11.6): 64 MiB segments, records up to 4 MiB. */
+    /** Production defaults (design 11.6): 64 MiB segments, records up to 4 MiB, no preallocation. */
     public static LogOptions defaults(String directory, String fileSuffix) {
         return new LogOptions(directory, fileSuffix, 64L << 20, 4 << 20);
+    }
+
+    /** Options without preallocation. */
+    public LogOptions(String directory, String fileSuffix, long segmentBytes, int maxPayloadBytes) {
+        this(directory, fileSuffix, segmentBytes, maxPayloadBytes, 0);
+    }
+
+    /** The same options with another preallocation distance (ADR 0060). */
+    public LogOptions withPreallocateBytes(int bytes) {
+        return new LogOptions(directory, fileSuffix, segmentBytes, maxPayloadBytes, bytes);
     }
 
     public LogOptions {
@@ -34,6 +48,9 @@ public record LogOptions(String directory, String fileSuffix, long segmentBytes,
         }
         if (maxPayloadBytes < 1) {
             throw new IllegalArgumentException("maxPayloadBytes must be positive: " + maxPayloadBytes);
+        }
+        if (preallocateBytes < 0) {
+            throw new IllegalArgumentException("preallocateBytes must not be negative: " + preallocateBytes);
         }
     }
 

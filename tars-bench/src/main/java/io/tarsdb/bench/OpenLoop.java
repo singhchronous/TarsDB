@@ -1,7 +1,9 @@
 package io.tarsdb.bench;
 
 import io.tarsdb.common.Bytes;
+import java.util.Queue;
 import java.util.SplittableRandom;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
@@ -60,6 +62,8 @@ final class OpenLoop {
     private final Mix mix;
     private final long keys;
     private final Bytes value;
+    private long slowNanos = Long.MAX_VALUE;
+    private Queue<String> slow = new ConcurrentLinkedQueue<>();
 
     OpenLoop(KvTarget target, Mix mix, long keys, int valueBytes, long seed) {
         this.target = target;
@@ -68,6 +72,16 @@ final class OpenLoop {
         byte[] v = new byte[valueBytes];
         new SplittableRandom(seed).nextBytes(v); // random, so no layer can compress it away
         this.value = Bytes.ofOwned(v);
+    }
+
+    /**
+     * From now on, every measured operation that succeeds but takes {@code thresholdNanos} or more is also
+     * written to {@code into} as "due time in epoch milliseconds,latency in microseconds,r or w", so the slow
+     * moments can be lined up with what the nodes were doing (ADR 0059).
+     */
+    void recordSlow(long thresholdNanos, Queue<String> into) {
+        slowNanos = thresholdNanos;
+        slow = into;
     }
 
     static Bytes key(long n) {
@@ -90,6 +104,7 @@ final class OpenLoop {
 
         long interval = 1_000_000_000L / perSecond;
         long start = System.nanoTime();
+        long epochOffsetNanos = System.currentTimeMillis() * 1_000_000L - start; // nanoTime to wall clock
         long measureFrom = start + warmupNanos;
         long end = measureFrom + measureNanos;
         boolean measuring = false;
@@ -123,6 +138,10 @@ final class OpenLoop {
                         case OK -> {
                             ok.incrementAndGet();
                             into.recordValue(latency);
+                            if (latency >= slowNanos) {
+                                slow.add((due + epochOffsetNanos) / 1_000_000L + "," + latency / 1_000 + ","
+                                        + (read ? "r" : "w"));
+                            }
                         }
                         case FAILED -> failed.incrementAndGet();
                         case TIMEOUT -> timeouts.incrementAndGet();

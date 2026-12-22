@@ -52,14 +52,14 @@ public final class RealStorage implements Storage {
 
     @Override
     public WritableFile create(String path) throws IOException {
-        return new RealWritableFile(FileChannel.open(
-                resolve(path), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE, StandardOpenOption.APPEND));
+        // Not APPEND: on Linux a positional write to a file opened for appending goes to the end (ADR 0060).
+        return new RealWritableFile(
+                FileChannel.open(resolve(path), StandardOpenOption.CREATE_NEW, StandardOpenOption.WRITE));
     }
 
     @Override
     public WritableFile openAppend(String path) throws IOException {
-        return new RealWritableFile(
-                FileChannel.open(resolve(path), StandardOpenOption.WRITE, StandardOpenOption.APPEND));
+        return new RealWritableFile(FileChannel.open(resolve(path), StandardOpenOption.WRITE));
     }
 
     @Override
@@ -175,9 +175,14 @@ public final class RealStorage implements Storage {
 
         @Override
         public void write(byte[] data, int offset, int length) throws IOException {
+            writeAt(channel.size(), data, offset, length);
+        }
+
+        @Override
+        public void writeAt(long position, byte[] data, int offset, int length) throws IOException {
             ByteBuffer buffer = ByteBuffer.wrap(data, offset, length);
             while (buffer.hasRemaining()) {
-                channel.write(buffer);
+                channel.write(buffer, position + buffer.position() - offset);
             }
         }
 

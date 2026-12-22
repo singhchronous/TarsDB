@@ -33,7 +33,7 @@ import org.HdrHistogram.Histogram;
  *        [--rates 200,400,800] [--warmup 5] [--duration 20] [--mix write|read|ycsb-a|ycsb-b]
  *        [--value BYTES] [--keys N] [--sessions N] [--loops N] [--read-mode READ_INDEX|LEASE|...]
  *        [--failover TRIALS] [--compose deploy/compose.yaml] [--kill CMD --restart CMD] [--note TEXT]
- *        [--out FILE]
+ *        [--slow-ms N --slow-out FILE] [--out FILE]
  * </pre>
  *
  * <p>A sweep runs the open-loop generator ({@link OpenLoop}) at each offered rate in turn and prints one row
@@ -44,6 +44,10 @@ import org.HdrHistogram.Histogram;
  * first successful write that started after it (design 15.4: "failover time"). For a cluster of plain
  * processes, such as the one on cloud machines (ADR 0058), {@code --kill} and {@code --restart} give shell
  * commands instead, with {@code {node}} replaced by the leader's id.
+ *
+ * <p>{@code --slow-out} writes every operation of a sweep that took {@code --slow-ms} (default 10) or more
+ * to a file, one line each: offered rate, due time in epoch milliseconds, latency in microseconds, r or w.
+ * Lined up with the nodes' GC logs and counters, it shows what the slow moments coincide with (ADR 0059).
  *
  * <p>{@code --note} adds a line to the method, for what the command line cannot show: where the generator
  * runs, which machines the nodes are.
@@ -82,7 +86,7 @@ public final class ClusterBench {
         System.err.println("usage: java -jar tars-bench.jar cluster [--target tars|etcd] [--config FILE] [--etcd URLS]"
                 + " [--rates R,R,...] [--warmup S] [--duration S] [--mix write|read|ycsb-a|ycsb-b] [--value BYTES]"
                 + " [--keys N] [--sessions N] [--loops N] [--read-mode MODE] [--failover TRIALS] [--compose FILE]"
-                + " [--kill CMD --restart CMD] [--note TEXT] [--out FILE]");
+                + " [--kill CMD --restart CMD] [--note TEXT] [--slow-ms N --slow-out FILE] [--out FILE]");
         System.exit(2);
     }
 
@@ -182,8 +186,14 @@ public final class ClusterBench {
 
     // ---- Offered load against latency ----
 
-    private void sweep(KvTarget target, OpenLoop.Mix mix, int valueBytes, long keys) throws InterruptedException {
+    private void sweep(KvTarget target, OpenLoop.Mix mix, int valueBytes, long keys)
+            throws InterruptedException, IOException {
         OpenLoop generator = new OpenLoop(target, mix, keys, valueBytes, 1);
+        java.util.Queue<String> slow = new java.util.concurrent.ConcurrentLinkedQueue<>();
+        List<String> slowLines = new ArrayList<>();
+        if (flags.containsKey("slow-out")) {
+            generator.recordSlow(TimeUnit.MILLISECONDS.toNanos(Long.parseLong(flag("slow-ms", "10"))), slow);
+        }
         if (mix.readFraction() > 0) {
             System.err.println("writing " + keys + " keys so reads find them ...");
             generator.preload(64);
@@ -208,6 +218,12 @@ public final class ClusterBench {
                     r.failed(),
                     r.timeouts(),
                     r.unfinished()));
+            for (String line = slow.poll(); line != null; line = slow.poll()) {
+                slowLines.add(rate.trim() + "," + line);
+            }
+        }
+        if (flags.containsKey("slow-out")) {
+            Files.write(Path.of(flags.get("slow-out")), slowLines);
         }
     }
 

@@ -71,6 +71,7 @@ public record ServerConfig(
             "raft.maxBatchBytes",
             "raft.logRetention",
             "raft.segmentBytes",
+            "raft.preallocateBytes",
             "engine.memtableBytes",
             "engine.blockCacheBytes",
             "engine.blockBytes");
@@ -143,7 +144,8 @@ public record ServerConfig(
                 d.maxSessions(),
                 number(p, "raft.logRetention", d.logRetention(), 0, Long.MAX_VALUE),
                 number(p, "raft.segmentBytes", d.logSegmentBytes(), 4 << 10, 1L << 30),
-                d.snapshotChunkBytes());
+                d.snapshotChunkBytes(),
+                (int) number(p, "raft.preallocateBytes", d.logPreallocateBytes(), 0, 64L << 20)); // ADR 0060
 
         return new ServerConfig(
                 nodeId,
