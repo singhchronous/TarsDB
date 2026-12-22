@@ -6,6 +6,7 @@
 #   deploy/azure/bench.sh run [SUITE...]   machine, tars, failover, etcd, engine (default: all, in that order);
 #                                          tail: the write tail with GC logs, counters and slow writes
 #                                          prealloc: writes with the log's zeros ahead off and on (ADR 0060)
+#                                          groupcommit, readmodes, values, gc: the rest of design 15.4 (ADR 0061)
 #   deploy/azure/bench.sh fetch            copy the results here, to docs/results/<date>-azure/
 #   deploy/azure/bench.sh ssh N            a shell on node N
 #   deploy/azure/bench.sh down             delete everything; nothing is billed afterwards
@@ -34,11 +35,15 @@ if [[ -n "$fake" ]]; then
   RATES="${RATES:-100,200}" WARMUP="${WARMUP:-2}" DURATION="${DURATION:-3}" MIXES="${MIXES:-write ycsb-a}"
   TRIALS="${TRIALS:-2}" ENGINE_ARGS="${ENGINE_ARGS:---keys 20000 --clients 4}" TAIL_RATES="${TAIL_RATES:-100 200}"
   PREALLOC_RATES="${PREALLOC_RATES:-100 200}" PREALLOC_ROUNDS="${PREALLOC_ROUNDS:-1}"
+  COMMIT_RATES="${COMMIT_RATES:-100}" VALUE_SIZES="${VALUE_SIZES:-100 1024}" VALUE_RATES="${VALUE_RATES:-100}"
+  GC_RATES="${GC_RATES:-100}"
 else
   RATES="${RATES:-500,1000,2000,4000,8000,16000}" WARMUP="${WARMUP:-5}" DURATION="${DURATION:-20}"
-  MIXES="${MIXES:-write read ycsb-a ycsb-b}" TRIALS="${TRIALS:-20}" ENGINE_ARGS="${ENGINE_ARGS:-}"
+  MIXES="${MIXES:-write read ycsb-a ycsb-b}" TRIALS="${TRIALS:-50}" ENGINE_ARGS="${ENGINE_ARGS:-}"
   TAIL_RATES="${TAIL_RATES:-1000 2000 4000}"
   PREALLOC_RATES="${PREALLOC_RATES:-1000 2000 3000 4000 6000 8000}" PREALLOC_ROUNDS="${PREALLOC_ROUNDS:-2}"
+  COMMIT_RATES="${COMMIT_RATES:-500 1000 2000 4000 8000}" VALUE_SIZES="${VALUE_SIZES:-100 1024 16384}"
+  VALUE_RATES="${VALUE_RATES:-500,1000,2000,4000,8000}" GC_RATES="${GC_RATES:-2000 4000}"
 fi
 
 log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
@@ -215,19 +220,32 @@ ENGINE_ARGS='$ENGINE_ARGS'
 TAIL_RATES='$TAIL_RATES'
 PREALLOC_RATES='$PREALLOC_RATES'
 PREALLOC_ROUNDS='$PREALLOC_ROUNDS'
+COMMIT_RATES='$COMMIT_RATES'
+VALUE_SIZES='$VALUE_SIZES'
+VALUE_RATES='$VALUE_RATES'
+GC_RATES='$GC_RATES'
 NOTE='$note'
 ENV
   done
   for suite in "${suites[@]}"; do
+    case "$suite" in
+      machine | tars | failover | etcd | tail | prealloc | groupcommit | readmodes | values | gc | engine) ;;
+      *) die "suite: machine, tars, failover, etcd, tail, prealloc, groupcommit, readmodes, values, gc or engine" ;;
+    esac
+  done
+  # A failed suite is reported and the rest still run; the results are always fetched before returning, since
+  # `down` after this deletes the machines and everything on them.
+  local failed=()
+  for suite in "${suites[@]}"; do
     log "suite $suite"
     case "$suite" in
-      machine) for i in 1 2 3; do remote "$i" "tarsdb/node.sh machine $i"; done ;;
-      tars | failover | etcd | tail | prealloc) remote 3 "tarsdb/node.sh suite $suite" ;;
-      engine) remote 1 "tarsdb/node.sh suite engine" ;;
-      *) die "suite: machine, tars, failover, etcd, tail, prealloc or engine" ;;
+      machine) for i in 1 2 3; do remote "$i" "tarsdb/node.sh machine $i" || failed+=("machine$i"); done ;;
+      engine) remote 1 "tarsdb/node.sh suite engine" || failed+=(engine) ;;
+      *) remote 3 "tarsdb/node.sh suite $suite" || failed+=("$suite") ;;
     esac
   done
   fetch
+  [[ ${#failed[@]} -eq 0 ]] || die "suites that failed: ${failed[*]} (results so far are fetched)"
 }
 
 fetch() {

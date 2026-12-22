@@ -79,6 +79,8 @@ public final class ClusterBench {
             flags.put(flag.substring(2), args[++i]);
         }
         new ClusterBench(flags).run(String.join(" ", args));
+        // The report is written; client threads still busy after an overloaded run must not keep the process alive.
+        System.exit(0);
     }
 
     private static void usage(String problem) {
@@ -99,7 +101,7 @@ public final class ClusterBench {
         int valueBytes = Integer.parseInt(flag("value", "100"));
         long keys = Long.parseLong(flag("keys", "10000"));
         OpenLoop.Mix mix = OpenLoop.Mix.parse(flag("mix", "write"));
-        try (KvTarget target = switch (targetName) {
+        KvTarget target = switch (targetName) {
             case "tars" ->
                 new TarsTarget(
                         tarsConfig(),
@@ -110,7 +112,8 @@ public final class ClusterBench {
                 new EtcdTarget(
                         Arrays.asList(flag("etcd", "http://localhost:2379").split(",")));
             default -> throw new IllegalArgumentException("target: tars or etcd, not " + targetName);
-        }) {
+        };
+        try {
             method(arguments, target, mix, valueBytes, keys);
             if (flags.containsKey("failover")) {
                 if (!targetName.equals("tars")) {
@@ -120,7 +123,28 @@ public final class ClusterBench {
             } else {
                 sweep(target, mix, valueBytes, keys);
             }
+            writeReport(); // before closing the clients, so a slow close cannot lose the results
+        } finally {
+            closeWithin(target, 10);
         }
+    }
+
+    /** Closes the clients, but gives up after {@code seconds}: the results are already written. */
+    private static void closeWithin(KvTarget target, int seconds) throws InterruptedException {
+        Thread closer = Thread.ofPlatform().daemon().name("bench-close").start(() -> {
+            try {
+                target.close();
+            } catch (RuntimeException e) {
+                System.err.println("closing the clients: " + e);
+            }
+        });
+        closer.join(Duration.ofSeconds(seconds));
+        if (closer.isAlive()) {
+            System.err.println("the clients did not close within " + seconds + " s; exiting anyway");
+        }
+    }
+
+    private void writeReport() throws Exception {
         if (flags.containsKey("out")) {
             Files.write(Path.of(flags.get("out")), lines);
         }

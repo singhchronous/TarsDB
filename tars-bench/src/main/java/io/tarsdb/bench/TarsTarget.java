@@ -35,6 +35,7 @@ final class TarsTarget implements KvTarget {
         final List<TcpClientNetwork> networks = new ArrayList<>();
         final ArrayDeque<TarsClient> idle = new ArrayDeque<>();
         final ArrayDeque<Consumer<TarsClient>> waiting = new ArrayDeque<>();
+        boolean closed; // once set, no operation starts: closing must not feed an overloaded queue to stopped timers
 
         Lane(int number) {
             loop = new EventLoop("bench-client-" + number);
@@ -42,6 +43,9 @@ final class TarsTarget implements KvTarget {
         }
 
         void run(Consumer<TarsClient> operation) {
+            if (closed) {
+                return;
+            }
             TarsClient client = idle.pollFirst();
             if (client == null) {
                 waiting.addLast(operation);
@@ -52,7 +56,7 @@ final class TarsTarget implements KvTarget {
 
         /** A session finished an operation: give it the next waiting one, or let it rest. */
         void release(TarsClient client) {
-            Consumer<TarsClient> operation = waiting.pollFirst();
+            Consumer<TarsClient> operation = closed ? null : waiting.pollFirst();
             if (operation == null) {
                 idle.addLast(client);
             } else {
@@ -124,7 +128,22 @@ final class TarsTarget implements KvTarget {
     @Override
     public void close() {
         for (Lane lane : lanes) {
-            lane.loop.post(() -> lane.networks.forEach(TcpClientNetwork::close));
+            // On the lane's own loop, and waited for: only once no operation can start and no reply can arrive
+            // may its timers stop. Stopping them first made queued operations fail against stopped timers
+            // after an overloaded run, and the generator never exited.
+            try {
+                lane.loop.call(() -> {
+                    lane.closed = true;
+                    lane.waiting.clear();
+                    lane.networks.forEach(TcpClientNetwork::close);
+                    return null;
+                });
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception e) {
+                throw new IllegalStateException("closing a client lane", e);
+            }
             lane.timers.close();
             lane.loop.close();
         }

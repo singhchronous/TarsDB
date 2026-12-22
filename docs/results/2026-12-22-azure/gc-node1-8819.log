@@ -1,0 +1,7 @@
+[2026-12-22T15:59:18.628+0000][0.672s] Using The Z Garbage Collector
+[2026-12-22T15:59:31.181+0000][13.225s] GC(0) Major Collection (Warmup)
+[2026-12-22T15:59:31.322+0000][13.366s] GC(0) Major Collection (Warmup) 206M(10%)->36M(2%) 0.141s
+[2026-12-22T15:59:49.298+0000][31.342s] GC(1) Major Collection (Warmup)
+[2026-12-22T15:59:49.443+0000][31.487s] GC(1) Major Collection (Warmup) 410M(20%)->80M(4%) 0.145s
+[2026-12-22T16:00:06.870+0000][48.914s] GC(2) Major Collection (Warmup)
+[2026-12-22T16:00:07.128+0000][49.172s] GC(2) Major Collection (Warmup) 616M(30%)->112M(5%) 0.258s

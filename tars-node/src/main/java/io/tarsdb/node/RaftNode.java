@@ -88,6 +88,8 @@ public final class RaftNode implements DurableLog.Listener {
      * @param snapshotChunkBytes most bytes of snapshot data per InstallSnapshot (design 10.4)
      * @param logPreallocateBytes how far ahead of its records the Raft log fills its segment with zeros, so a
      *     flush need not make a new file length durable; 0 for never (ADR 0060: {@code raft.preallocateBytes})
+     * @param logGroupCommit false makes every log flush carry one record, only to measure what group commit is
+     *     worth (ADR 0061: {@code raft.groupCommit})
      */
     public record Options(
             RaftOptions raft,
@@ -96,7 +98,8 @@ public final class RaftNode implements DurableLog.Listener {
             long logRetention,
             long logSegmentBytes,
             int snapshotChunkBytes,
-            int logPreallocateBytes) {
+            int logPreallocateBytes,
+            boolean logGroupCommit) {
 
         public Options {
             if (engine.writeAheadLog()) {
@@ -116,19 +119,34 @@ public final class RaftNode implements DurableLog.Listener {
                     100_000,
                     64L << 20,
                     1 << 20,
-                    64 << 10);
+                    64 << 10,
+                    true);
         }
 
         /** The same options with another Raft timing. */
         public Options withRaft(RaftOptions other) {
             return new Options(
-                    other, engine, maxSessions, logRetention, logSegmentBytes, snapshotChunkBytes, logPreallocateBytes);
+                    other,
+                    engine,
+                    maxSessions,
+                    logRetention,
+                    logSegmentBytes,
+                    snapshotChunkBytes,
+                    logPreallocateBytes,
+                    logGroupCommit);
         }
 
         /** The same options with another log retention. */
         public Options withLogRetention(long entries) {
             return new Options(
-                    raft, engine, maxSessions, entries, logSegmentBytes, snapshotChunkBytes, logPreallocateBytes);
+                    raft,
+                    engine,
+                    maxSessions,
+                    entries,
+                    logSegmentBytes,
+                    snapshotChunkBytes,
+                    logPreallocateBytes,
+                    logGroupCommit);
         }
     }
 
@@ -295,7 +313,12 @@ public final class RaftNode implements DurableLog.Listener {
         StateMachine stateMachine = StateMachine.open(engine, options.maxSessions(), bugs);
         RaftRecords.Replay replay = new RaftRecords.Replay();
         LogOptions logOptions = new LogOptions(
-                LOG_DIRECTORY, LOG_SUFFIX, options.logSegmentBytes(), 4 << 20, options.logPreallocateBytes());
+                LOG_DIRECTORY,
+                LOG_SUFFIX,
+                options.logSegmentBytes(),
+                4 << 20,
+                options.logPreallocateBytes(),
+                options.logGroupCommit());
         DurableLog log = DurableLog.open(
                 storage, env.background(), logOptions, bugs, oldestSegment(storage, logOptions), replay::accept);
         RaftRecords.Recovered recovered = replay.result();

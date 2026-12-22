@@ -95,6 +95,27 @@ class DurableLogTest {
         assertTrue(disk.isFullyDurable());
     }
 
+    /** With group commit off, each flush carries one record, so five appends need five flushes (ADR 0061). */
+    @Test
+    void withoutGroupCommitEachFlushCarriesOneRecord() throws IOException {
+        Trace trace = new Trace();
+        SimDisk disk = new SimDisk(new SplitMix64(1), SimDisk.Faults.none(), trace);
+        Process process = new Process(1, trace, OPTIONS.withGroupCommit(false));
+        DurableLog log = process.open(disk, PlantedBugs.none());
+        for (int i = 0; i < 5; i++) {
+            log.append(new LogRecord(1, payload(i))); // all in one event
+        }
+        process.kernel.runUntilIdle();
+        assertEquals(List.of(1L, 2L, 3L, 4L, 5L), process.durableTickets);
+        assertEquals(5, log.flushes());
+        assertTrue(disk.isFullyDurable());
+    }
+
+    @Test
+    void crashAtEveryDiskOperationWithoutGroupCommit() throws IOException {
+        crashAtEveryDiskOperation(PREALLOCATED.withGroupCommit(false));
+    }
+
     @Test
     void segmentsRollAndReplayInOrder() throws IOException {
         segmentsRollAndReplayInOrder(OPTIONS);

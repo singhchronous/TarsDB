@@ -72,6 +72,7 @@ public record ServerConfig(
             "raft.logRetention",
             "raft.segmentBytes",
             "raft.preallocateBytes",
+            "raft.groupCommit",
             "engine.memtableBytes",
             "engine.blockCacheBytes",
             "engine.blockBytes");
@@ -145,7 +146,8 @@ public record ServerConfig(
                 number(p, "raft.logRetention", d.logRetention(), 0, Long.MAX_VALUE),
                 number(p, "raft.segmentBytes", d.logSegmentBytes(), 4 << 10, 1L << 30),
                 d.snapshotChunkBytes(),
-                (int) number(p, "raft.preallocateBytes", d.logPreallocateBytes(), 0, 64L << 20)); // ADR 0060
+                (int) number(p, "raft.preallocateBytes", d.logPreallocateBytes(), 0, 64L << 20), // ADR 0060
+                bool(p, "raft.groupCommit", d.logGroupCommit())); // ADR 0061
 
         return new ServerConfig(
                 nodeId,
@@ -172,6 +174,18 @@ public record ServerConfig(
         } catch (NumberFormatException e) {
             throw new ConfigException(name + " must be up to 16 hex digits: " + value);
         }
+    }
+
+    private static boolean bool(Properties p, String name, boolean fallback) throws ConfigException {
+        String value = p.getProperty(name);
+        if (value == null) {
+            return fallback;
+        }
+        return switch (value.trim()) {
+            case "true" -> true;
+            case "false" -> false;
+            default -> throw new ConfigException(name + " must be true or false: " + value);
+        };
     }
 
     private static long number(Properties p, String name, long fallback, long min, long max) throws ConfigException {

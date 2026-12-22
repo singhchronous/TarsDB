@@ -1,0 +1,75 @@
+[2026-12-22T15:24:35.256+0000][0.006s] Using G1
+[2026-12-22T15:24:35.672+0000][0.423s] GC(0) Pause Young (Normal) (G1 Evacuation Pause) 17M->4M(252M) 5.850ms
+[2026-12-22T15:24:37.886+0000][2.637s] GC(1) Pause Young (Normal) (G1 Evacuation Pause) 82M->8M(252M) 10.268ms
+[2026-12-22T15:24:42.597+0000][7.347s] GC(2) Pause Young (Normal) (G1 Evacuation Pause) 128M->8M(252M) 11.925ms
+[2026-12-22T15:25:06.125+0000][30.875s] GC(3) Pause Young (Normal) (G1 Evacuation Pause) 152M->8M(252M) 10.825ms
+[2026-12-22T15:25:18.256+0000][43.006s] GC(4) Pause Young (Normal) (G1 Evacuation Pause) 152M->8M(252M) 9.108ms
+[2026-12-22T15:25:30.359+0000][55.110s] GC(5) Pause Young (Normal) (G1 Evacuation Pause) 152M->9M(252M) 9.715ms
+[2026-12-22T15:25:36.693+0000][61.444s] GC(6) Pause Young (Normal) (G1 Evacuation Pause) 153M->8M(252M) 10.219ms
+[2026-12-22T15:25:42.802+0000][67.552s] GC(7) Pause Young (Normal) (G1 Evacuation Pause) 152M->8M(252M) 9.204ms
+[2026-12-22T15:25:48.902+0000][73.652s] GC(8) Pause Young (Normal) (G1 Evacuation Pause) 152M->9M(252M) 10.370ms
+[2026-12-22T15:25:55.041+0000][79.791s] GC(9) Pause Young (Normal) (G1 Evacuation Pause) 153M->8M(252M) 9.646ms
+[2026-12-22T15:25:58.616+0000][83.367s] GC(10) Pause Young (Normal) (G1 Evacuation Pause) 152M->8M(252M) 9.963ms
+[2026-12-22T15:26:01.691+0000][86.442s] GC(11) Pause Young (Normal) (G1 Evacuation Pause) 152M->8M(252M) 13.033ms
+[2026-12-22T15:26:04.769+0000][89.519s] GC(12) Pause Young (Normal) (G1 Evacuation Pause) 152M->9M(252M) 9.809ms
+[2026-12-22T15:26:07.866+0000][92.616s] GC(13) Pause Young (Normal) (G1 Evacuation Pause) 153M->8M(252M) 10.050ms
+[2026-12-22T15:26:10.960+0000][95.711s] GC(14) Pause Young (Normal) (G1 Evacuation Pause) 152M->9M(252M) 10.060ms
+[2026-12-22T15:26:14.056+0000][98.806s] GC(15) Pause Young (Normal) (G1 Evacuation Pause) 153M->8M(252M) 10.479ms
+[2026-12-22T15:26:17.192+0000][101.943s] GC(16) Pause Young (Normal) (G1 Evacuation Pause) 154M->9M(252M) 7.601ms
+[2026-12-22T15:26:20.375+0000][105.125s] GC(17) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.756ms
+[2026-12-22T15:26:22.298+0000][107.049s] GC(18) Pause Young (Normal) (G1 Evacuation Pause) 158M->8M(252M) 1.603ms
+[2026-12-22T15:26:23.907+0000][108.658s] GC(19) Pause Young (Normal) (G1 Evacuation Pause) 157M->9M(252M) 1.272ms
+[2026-12-22T15:26:25.521+0000][110.271s] GC(20) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.369ms
+[2026-12-22T15:26:27.132+0000][111.883s] GC(21) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.653ms
+[2026-12-22T15:26:28.752+0000][113.503s] GC(22) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.563ms
+[2026-12-22T15:26:30.359+0000][115.110s] GC(23) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.490ms
+[2026-12-22T15:26:31.973+0000][116.723s] GC(24) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.941ms
+[2026-12-22T15:26:33.573+0000][118.324s] GC(25) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 2.236ms
+[2026-12-22T15:26:35.189+0000][119.939s] GC(26) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 2.783ms
+[2026-12-22T15:26:36.791+0000][121.542s] GC(27) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.811ms
+[2026-12-22T15:26:38.405+0000][123.155s] GC(28) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.538ms
+[2026-12-22T15:26:40.015+0000][124.766s] GC(29) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.521ms
+[2026-12-22T15:26:41.624+0000][126.375s] GC(30) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.543ms
+[2026-12-22T15:26:43.234+0000][127.985s] GC(31) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.618ms
+[2026-12-22T15:26:44.844+0000][129.594s] GC(32) Pause Young (Normal) (G1 Evacuation Pause) 158M->9M(252M) 1.510ms
+[2026-12-22T15:26:46.271+0000][131.021s] GC(33) Pause Young (Normal) (G1 Evacuation Pause) 158M->16M(252M) 16.374ms
+[2026-12-22T15:26:47.166+0000][131.916s] GC(34) Pause Young (Normal) (G1 Evacuation Pause) 158M->25M(252M) 23.747ms
+[2026-12-22T15:26:47.931+0000][132.681s] GC(35) Pause Young (Normal) (G1 Evacuation Pause) 158M->46M(252M) 51.626ms
+[2026-12-22T15:26:48.535+0000][133.285s] GC(36) Pause Young (Normal) (G1 Evacuation Pause) 147M->75M(252M) 70.946ms
+[2026-12-22T15:26:49.218+0000][133.969s] GC(37) Pause Young (Normal) (G1 Evacuation Pause) 185M->114M(252M) 79.675ms
+[2026-12-22T15:26:49.672+0000][134.423s] GC(38) Pause Young (Normal) (G1 Evacuation Pause) 193M->143M(459M) 61.619ms
+[2026-12-22T15:26:50.730+0000][135.481s] GC(39) Pause Young (Normal) (G1 Evacuation Pause) 323M->203M(459M) 114.784ms
+[2026-12-22T15:26:51.496+0000][136.247s] GC(40) Pause Young (Normal) (G1 Evacuation Pause) 344M->250M(459M) 102.976ms
+[2026-12-22T15:26:52.133+0000][136.884s] GC(41) Pause Young (Concurrent Start) (G1 Evacuation Pause) 364M->290M(459M) 86.053ms
+[2026-12-22T15:26:52.133+0000][136.884s] GC(42) Concurrent Mark Cycle
+[2026-12-22T15:26:52.678+0000][137.429s] GC(43) Pause Young (Normal) (G1 Evacuation Pause) 381M->322M(777M) 77.686ms
+[2026-12-22T15:26:53.325+0000][138.075s] GC(42) Pause Remark 440M->356M(777M) 12.615ms
+[2026-12-22T15:26:53.588+0000][138.339s] GC(42) Pause Cleanup 396M->396M(777M) 0.047ms
+[2026-12-22T15:26:53.600+0000][138.351s] GC(42) Concurrent Mark Cycle 1467.006ms
+[2026-12-22T15:26:54.168+0000][138.918s] GC(44) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 479M->323M(777M) 180.221ms
+[2026-12-22T15:26:55.537+0000][140.288s] GC(45) Pause Young (Mixed) (G1 Evacuation Pause) 542M->391M(777M) 264.927ms
+[2026-12-22T15:26:56.595+0000][141.345s] GC(46) Pause Young (Mixed) (G1 Evacuation Pause) 597M->449M(777M) 177.077ms
+[2026-12-22T15:26:57.524+0000][142.275s] GC(47) Pause Young (Mixed) (G1 Evacuation Pause) 626M->502M(777M) 164.418ms
+[2026-12-22T15:26:58.310+0000][143.061s] GC(48) Pause Young (Concurrent Start) (G1 Evacuation Pause) 651M->552M(1095M) 112.192ms
+[2026-12-22T15:26:58.310+0000][143.061s] GC(49) Concurrent Mark Cycle
+[2026-12-22T15:27:00.098+0000][144.848s] GC(50) Pause Young (Normal) (G1 Evacuation Pause) 842M->654M(1095M) 170.007ms
+[2026-12-22T15:27:00.438+0000][145.189s] GC(49) Pause Remark 732M->550M(1095M) 10.469ms
+[2026-12-22T15:27:01.456+0000][146.207s] GC(51) Pause Young (Normal) (G1 Evacuation Pause) 702M->551M(1095M) 195.225ms
+[2026-12-22T15:27:01.481+0000][146.231s] GC(49) Pause Cleanup 557M->557M(1095M) 0.092ms
+[2026-12-22T15:27:01.494+0000][146.245s] GC(49) Concurrent Mark Cycle 3183.908ms
+[2026-12-22T15:27:02.745+0000][147.495s] GC(52) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 787M->631M(1095M) 159.094ms
+[2026-12-22T15:27:03.286+0000][148.037s] GC(53) Pause Young (Mixed) (G1 Evacuation Pause) 701M->646M(1095M) 215.378ms
+[2026-12-22T15:27:03.884+0000][148.635s] GC(54) Pause Young (Mixed) (G1 Evacuation Pause) 782M->678M(1095M) 84.667ms
+[2026-12-22T15:27:04.732+0000][149.482s] GC(55) Pause Young (Mixed) (G1 Evacuation Pause) 829M->718M(1298M) 102.648ms
+[2026-12-22T15:27:05.708+0000][150.458s] GC(56) Pause Young (Mixed) (G1 Evacuation Pause) 881M->760M(1298M) 119.126ms
+[2026-12-22T15:27:06.700+0000][151.451s] GC(57) Pause Young (Mixed) (G1 Evacuation Pause) 933M->803M(1298M) 122.253ms
+[2026-12-22T15:27:07.773+0000][152.524s] GC(58) Pause Young (Mixed) (G1 Evacuation Pause) 998M->859M(1298M) 133.774ms
+[2026-12-22T15:27:09.185+0000][153.935s] GC(59) Pause Young (Concurrent Start) (G1 Evacuation Pause) 1098M->941M(1388M) 157.847ms
+[2026-12-22T15:27:09.185+0000][153.935s] GC(60) Concurrent Mark Cycle
+[2026-12-22T15:27:10.669+0000][155.420s] GC(61) Pause Young (Normal) (G1 Evacuation Pause) 1184M->1026M(1388M) 160.009ms
+[2026-12-22T15:27:11.515+0000][156.266s] GC(60) Pause Remark 1141M->844M(1388M) 5.555ms
+[2026-12-22T15:27:12.109+0000][156.860s] GC(60) Pause Cleanup 884M->884M(1388M) 0.079ms
+[2026-12-22T15:27:12.118+0000][156.869s] GC(60) Concurrent Mark Cycle 2933.316ms
+[2026-12-22T15:27:12.780+0000][157.530s] GC(62) Pause Young (Prepare Mixed) (G1 Evacuation Pause) 928M->784M(1388M) 149.446ms
+[2026-12-22T15:27:14.294+0000][159.045s] GC(63) Pause Young (Mixed) (G1 Evacuation Pause) 909M->792M(1388M) 166.713ms
+[2026-12-22T15:27:15.699+0000][160.450s] GC(64) Pause Young (Mixed) (G1 Evacuation Pause) 897M->797M(1388M) 207.597ms

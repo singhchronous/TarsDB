@@ -316,6 +316,9 @@ public final class DurableLog {
             startNextSegment();
         }
         chain = LogFormat.writeFrame(openRecords, chain, record.type(), payload);
+        if (!options.groupCommit()) {
+            moveOpenRecordsToSteps(); // each record its own step, so a flush can take exactly one (ADR 0061)
+        }
         segmentSize += frameBytes;
         bytesAppended += frameBytes;
         appended++;
@@ -459,9 +462,22 @@ public final class DurableLog {
         if (steps.isEmpty()) {
             return;
         }
-        List<Step> batch = List.copyOf(steps);
-        steps.clear();
-        long upTo = appended;
+        List<Step> batch;
+        long upTo;
+        if (options.groupCommit()) {
+            batch = List.copyOf(steps);
+            upTo = appended;
+        } else {
+            // ADR 0061: only the steps up to the first record; that record is the only one this flush covers
+            int end = 0;
+            while (end < steps.size() && !(steps.get(end) instanceof Step.WriteRecords)) {
+                end++;
+            }
+            boolean hasRecord = end < steps.size();
+            batch = List.copyOf(steps.subList(0, hasRecord ? end + 1 : end));
+            upTo = hasRecord ? durable + 1 : durable;
+        }
+        steps.subList(0, batch.size()).clear();
         flushing = true;
         recordsInFlush = upTo - durable;
         flushStartedAt = clock.map(Clock::nanoTime).orElse(0L);

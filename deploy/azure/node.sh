@@ -4,12 +4,15 @@
 #
 #   node.sh install                 Java, etcd, jq; data folder on the machine's local SSD
 #   node.sh machine N               processor, memory, disks and a 4 KiB synchronous-write test
-#   node.sh tars-start N [PREALLOCATE] | tars-stop | tars-kill | etcd-start N | etcd-stop
+#   node.sh tars-start N [key=value ...] [jvm:FLAG ...] | tars-stop | tars-kill | etcd-start N | etcd-stop
+#                                   key=value lines go into the node's config, jvm: flags to its JVM
 #   node.sh disk                    this machine's local-SSD line of /proc/diskstats
-#   node.sh suite tars|failover|etcd|tail|prealloc|engine  (all from node 3 but engine, from node 1)
+#   node.sh suite tars|failover|etcd|tail|prealloc|groupcommit|readmodes|values|gc|engine
+#                                   (all from node 3 but engine, from node 1)
 #
 # Settings come from ~/tarsdb/bench.env, written by bench.sh: RATES, WARMUP, DURATION, MIXES, TRIALS,
-# ENGINE_ARGS, TAIL_RATES, PREALLOC_RATES, PREALLOC_ROUNDS, NOTE. Every node and the generator write a GC log with wall-clock times to
+# ENGINE_ARGS, TAIL_RATES, PREALLOC_RATES, PREALLOC_ROUNDS, COMMIT_RATES, VALUE_SIZES, VALUE_RATES, GC_RATES,
+# NOTE. Every node and the generator write a GC log with wall-clock times to
 # ~/results, for lining pauses up with slow requests (ADR 0059).
 set -euo pipefail
 
@@ -73,7 +76,8 @@ machine() {
 # ---- TarsDB ----
 
 tars_start() {
-  local n=$1 peers="" i
+  local n=$1 peers="" i arg jvm=()
+  shift
   for i in 1 2 3; do peers+="${peers:+,}$i=$(ip "$i"):7001"; done
   mkdir -p "$data/tars" "$home/logs"
   cat > "$home/node.conf" <<CONF
@@ -85,9 +89,11 @@ listen.peer=7001
 listen.client=7101
 listen.metrics=7201
 CONF
-  # ADR 0060: bytes of zeros the Raft log keeps ahead of its records; the node's default when not given
-  [[ -n "${2:-}" ]] && echo "raft.preallocateBytes=$2" >> "$home/node.conf"
-  setsid nohup java "-Xms$heap" "-Xmx$heap" "-Xlog:gc:file=$results/gc-node$n-%p.log:time,uptime" \
+  # Settings for one experiment, such as raft.preallocateBytes=0 (ADR 0060) or jvm:-XX:+UseZGC (ADR 0061)
+  for arg in "$@"; do
+    if [[ "$arg" == jvm:* ]]; then jvm+=("${arg#jvm:}"); else echo "$arg" >> "$home/node.conf"; fi
+  done
+  setsid nohup java "-Xms$heap" "-Xmx$heap" "${jvm[@]}" "-Xlog:gc:file=$results/gc-node$n-%p.log:time,uptime" \
     -jar "$home/tars.jar" server --config "$home/node.conf" \
     >> "$home/logs/tars.log" 2>&1 < /dev/null &
   echo $! > "$home/tars.pid"
@@ -199,9 +205,13 @@ etcd_leader_off_3() {
 
 # ---- Suites, run from node 3 (engine: node 1) ----
 
+# A run that hangs (an overloaded generator once did, for an hour) is stopped after an hour, and a failed
+# run does not stop the suite: the next measurement goes on and the results so far are kept.
 bench() {
-  java -Xmx2g --enable-native-access=ALL-UNNAMED "-Xlog:gc:file=$results/gc-generator-%p.log:time,uptime" \
-    -jar "$home/tars-bench.jar" "$@"
+  local status=0
+  timeout --kill-after=30 3600 java -Xmx2g --enable-native-access=ALL-UNNAMED \
+    "-Xlog:gc:file=$results/gc-generator-%p.log:time,uptime" -jar "$home/tars-bench.jar" "$@" || status=$?
+  [[ $status -eq 0 ]] || log "tars-bench exited with status $status; going on"
 }
 
 # Every half second, the counters that could explain a slow moment, from every node: memtable flushes,
@@ -229,6 +239,14 @@ disk() {
   awk -v d="$dev" '$3 == d' /proc/diskstats
 }
 disks() { local i; for i in 1 2 3; do on "$i" disk > "$results/$1-node$i.disk" || true; done; }
+
+# A new cluster from empty data folders, every node started with the same settings (see tars-start).
+fresh_cluster() {
+  local i
+  for i in 1 2 3; do on "$i" "tars-stop; rm -rf $data/tars"; done
+  for i in 1 2 3; do on "$i" tars-start "$i" "$@"; done
+  tars_wait
+}
 
 suite() {
   mkdir -p "$results"
@@ -300,7 +318,7 @@ suite() {
       for round in $(seq 1 "$PREALLOC_ROUNDS"); do
         for setting in 0 65536; do
           for i in 1 2 3; do on "$i" "tars-stop; rm -rf $data/tars"; done
-          for i in 1 2 3; do on "$i" tars-start "$i" "$setting"; done
+          for i in 1 2 3; do on "$i" tars-start "$i" "raft.preallocateBytes=$setting"; done
           tars_wait
           for rate in $PREALLOC_RATES; do
             tars_leader_off_3
@@ -317,6 +335,72 @@ suite() {
         done
       done
       ;;
+    groupcommit)
+      # Design 15.4: how much does batching fsyncs help? Writes with group commit on and off (ADR 0061).
+      client_conf
+      local setting
+      for setting in true false; do
+        fresh_cluster "raft.groupCommit=$setting"
+        for rate in $COMMIT_RATES; do
+          tars_leader_off_3
+          local name="groupcommit-$setting-$rate"
+          log "TarsDB writes at $rate per second, raft.groupCommit=$setting"
+          scrape "$name-before"
+          bench cluster --target tars --config "$home/client.conf" --mix write --rates "$rate" \
+            --warmup "$WARMUP" --duration "$DURATION" \
+            --note "$NOTE; raft.groupCommit=$setting; leader node $(tars_leader)" --out "$results/$name.md"
+          scrape "$name-after"
+        done
+        for i in 1 2 3; do on "$i" tars-stop; done
+      done
+      ;;
+    readmodes)
+      # Design 15.4: what does a linearizable read cost? ReadIndex against lease reads, on one cluster.
+      client_conf
+      fresh_cluster
+      local mode
+      for mode in READ_INDEX LEASE; do
+        tars_leader_off_3
+        log "TarsDB reads by $mode, offered $RATES per second"
+        bench cluster --target tars --config "$home/client.conf" --mix read --read-mode "$mode" --rates "$RATES" \
+          --warmup "$WARMUP" --duration "$DURATION" --note "$NOTE; leader node $(tars_leader)" \
+          --out "$results/readmode-$mode.md"
+      done
+      for i in 1 2 3; do on "$i" tars-stop; done
+      ;;
+    values)
+      # Design 15.4: how does payload size shift the bottleneck? Writes of each value size, fresh cluster each.
+      client_conf
+      local size
+      for size in $VALUE_SIZES; do
+        fresh_cluster
+        tars_leader_off_3
+        log "TarsDB writes of $size-byte values, offered $VALUE_RATES per second"
+        bench cluster --target tars --config "$home/client.conf" --mix write --value "$size" --rates "$VALUE_RATES" \
+          --warmup "$WARMUP" --duration "$DURATION" --note "$NOTE; leader node $(tars_leader)" \
+          --out "$results/value-$size.md"
+        for i in 1 2 3; do on "$i" tars-stop; done
+      done
+      ;;
+    gc)
+      # The remaining write p99.9 (ADR 0061): the same writes with G1, the default, and with ZGC, whose pauses
+      # are under a millisecond. If the slowest writes follow the collector, they were GC pauses.
+      client_conf
+      local collector flag
+      for collector in g1 zgc; do
+        flag=""
+        [[ "$collector" == zgc ]] && flag="jvm:-XX:+UseZGC"
+        fresh_cluster ${flag:+"$flag"}
+        for rate in $GC_RATES; do
+          tars_leader_off_3
+          log "TarsDB writes at $rate per second, collector $collector"
+          bench cluster --target tars --config "$home/client.conf" --mix write --rates "$rate" \
+            --warmup "$WARMUP" --duration "$DURATION" --note "$NOTE; collector $collector; leader node $(tars_leader)" \
+            --slow-ms 10 --slow-out "$results/gcmode-$collector-$rate-slow.csv" --out "$results/gcmode-$collector-$rate.md"
+        done
+        for i in 1 2 3; do on "$i" tars-stop; done
+      done
+      ;;
     engine)
       rm -rf "$data/engine"
       log "engines, TarsDB against RocksDB, on this machine's local SSD"
@@ -324,14 +408,14 @@ suite() {
       bench engine --dir "$data/engine" $ENGINE_ARGS --out "$results/engine.md"
       rm -rf "$data/engine"
       ;;
-    *) echo "suite: tars, failover, etcd, tail, prealloc or engine" >&2; exit 2 ;;
+    *) echo "suite: tars, failover, etcd, tail, prealloc, groupcommit, readmodes, values, gc or engine" >&2; exit 2 ;;
   esac
 }
 
 case "${1:-}" in
   install) install ;;
   machine) machine "$2" ;;
-  tars-start) tars_start "$2" "${3:-}" ;;
+  tars-start) shift; tars_start "$@" ;;
   disk) disk ;;
   tars-stop) tars_signal TERM ;;
   tars-kill) tars_signal KILL ;;

@@ -24,7 +24,7 @@ import org.HdrHistogram.Histogram;
  *
  * <p>Each engine gets a fresh directory and runs, in order: a random fill (in its own directory), then a
  * sequential fill, overwrite, reopen, random reads with a cold and then a warm cache, reads of missing keys,
- * a full scan, the two YCSB mixes, and a reopen with unflushed writes in the log. The report states the
+ * the warm and missing reads again with one client (so both engines read on one thread; ADR 0061), a full scan, the two YCSB mixes, and a reopen with unflushed writes in the log. The report states the
  * method (machine, Java, flags, command) beside the numbers.
  *
  * <p>These runs are closed loop: K clients, each with one operation in flight. That measures how fast the
@@ -172,6 +172,10 @@ public final class EngineBench {
     }
 
     private Workload workload(String name, long operations, double writes, Workload.Keys keyMode) {
+        return workload(name, operations, writes, keyMode, clients);
+    }
+
+    private Workload workload(String name, long operations, double writes, Workload.Keys keyMode, int clients) {
         return new Workload(
                 name, operations, Math.min(operations / 10, 50_000), clients, writes, keyMode, keys, valueBytes);
     }
@@ -214,6 +218,10 @@ public final class EngineBench {
             readPhase(store, workload("readrandom cold", reads, 0.0, Workload.Keys.RANDOM));
             readPhase(store, workload("readrandom warm", reads, 0.0, Workload.Keys.RANDOM));
             readPhase(store, workload("readmissing", reads, 0.0, Workload.Keys.MISSING));
+            // TarsDB serves every call on one event loop (design 5.5); RocksDB's clients each read on their own
+            // thread. One client compares the two on one thread each (ADR 0061).
+            readPhase(store, workload("readrandom warm, 1 client", reads, 0.0, Workload.Keys.RANDOM, 1));
+            readPhase(store, workload("readmissing, 1 client", reads, 0.0, Workload.Keys.MISSING, 1));
 
             long scanStart = System.nanoTime();
             long scanned = store.scanAll();
@@ -242,12 +250,14 @@ public final class EngineBench {
         String files = after.filesChecked() < 0
                 ? ""
                 : String.format(
-                        Locale.ROOT, "%.2f files", (double) (after.filesChecked() - before.filesChecked()) / readsDone);
+                        Locale.ROOT,
+                        "%.2f files checked",
+                        (double) (after.filesChecked() - before.filesChecked()) / readsDone);
         String blocks = String.format(
                 Locale.ROOT, "%.2f blocks", (double) (after.blocksRead() - before.blocksRead()) / readsDone);
         String filter = "";
         long checked = after.filesChecked() - before.filesChecked();
-        if (after.filterNegatives() >= 0 && checked > 0 && workload.name().equals("readmissing")) {
+        if (after.filterNegatives() >= 0 && checked > 0 && workload.name().startsWith("readmissing")) {
             // design 4.5: every file checked for a missing key is a chance of a false "maybe"
             long falseMaybes = checked - (after.filterNegatives() - before.filterNegatives());
             filter = String.format(Locale.ROOT, "; filter false positives %.3f%%", 100.0 * falseMaybes / checked);

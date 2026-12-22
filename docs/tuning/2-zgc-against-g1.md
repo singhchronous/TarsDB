@@ -34,6 +34,21 @@ Pause times under 1 ms show as 0 in our histogram's sum, because the JVM reports
 **Not kept:** G1 stays the default. ZGC is worth revisiting when heaps are large enough for G1's young
 pauses to grow, or when allocation is heavy enough for pauses to reach p99.9.
 
+## Repeated on the cloud machines (ADR 0061)
+
+On the benchmark machines of the [results page](../results/README.md), after ADR 0060 removed the disk's
+own tail, writes only, a fresh cluster for each collector (`gcmode-*.md`):
+
+| writes/s | G1 p99 / p99.9 / max ms | ZGC p99 / p99.9 / max ms |
+|---:|---|---|
+| 2,000 | 5.5 / 34 / 52 | 5.7 / 11 / 25 |
+| 4,000 | 12 / 67 / 85 | 7.8 / 20 / 26 |
+
+There ZGC does lower p99.9, by about two thirds. The Mac's latency was set by its shared disk, which hid the
+pauses; on these machines writes take about 2 ms, the load is higher, and the leader's young pauses (up to 70 ms in its GC log
+during the G1 runs, `gc-node1-8594.log`) now reach the slowest 0.1%. G1 still stays the default, for the processor time and
+memory measured above, and the results page recommends ZGC where p99.9 matters most.
+
 ## Flame graphs
 
 G1: experiment 1's [CPU](flames/1-encoded-once-cpu.html) and [allocation](flames/1-encoded-once-alloc.html)

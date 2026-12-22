@@ -4,7 +4,7 @@
 - machine: Linux 7.0.0-1020-azure (amd64), 2 CPUs
 - processor: AMD EPYC 7763 64-Core Processor
 - Java: OpenJDK 64-Bit Server VM 25.0.5.1+2-LTS
-- generator JVM flags: -Xmx2g --enable-native-access=ALL-UNNAMED
+- generator JVM flags: -Xmx2g --enable-native-access=ALL-UNNAMED -Xlog:gc:file=/home/tars/results/gc-generator-%p.log:time,uptime
 - command: java -jar tars-bench.jar cluster --target tars --config /home/tars/tarsdb/client.conf --mix ycsb-a --rates 500,1000,2000,4000,8000,16000 --warmup 5 --duration 20 --note Azure indiasouthcentral: nodes 1 and 2 Standard_D2as_v4, node 3 Standard_E2as_v4, 2 vCPUs each, each with its own local SSD; generator on node 3, a follower, sharing its 2 vCPUs; leader node 1 --out /home/tars/results/tars-ycsb-a.md
 - system: TarsDB, 64 client sessions on 4 event loops, reads by READ_INDEX
 - load: open loop (design 15.2): fixed rate, each operation timed from when it was due; mix ycsb-a (50% reads, 50% updates); 10000 keys of 20 bytes, uniform; values 100 random bytes
@@ -13,9 +13,9 @@
 
 | offered/s | achieved/s | writes p50 / p99 / p99.9 / max | reads p50 / p99 / p99.9 / max | failed | timed out | unfinished |
 |---:|---:|---|---|---:|---:|---:|
-| 500 | 500 | 1,866 / 5,414 / 7,929 / 12,189 | 1,499 / 5,267 / 8,830 / 11,624 | 0 | 0 | 0 |
-| 1,000 | 1,000 | 1,835 / 5,746 / 22,183 / 44,040 | 1,546 / 5,853 / 28,016 / 42,205 | 0 | 0 | 0 |
-| 2,000 | 2,000 | 1,795 / 5,550 / 8,593 / 17,924 | 1,869 / 6,029 / 9,486 / 19,120 | 0 | 0 | 0 |
-| 4,000 | 4,000 | 2,252 / 28,033 / 32,030 / 35,651 | 2,768 / 28,114 / 32,948 / 35,880 | 0 | 0 | 0 |
-| 8,000 | 8,000 | 6,565 / 32,112 / 36,995 / 45,416 | 7,409 / 33,439 / 38,076 / 46,465 | 0 | 0 | 0 |
-| 16,000 | 16,000 | 2,864,709 / 4,919,918 / 4,999,610 / 5,007,998 | 2,866,806 / 4,924,112 / 4,999,610 / 5,007,998 | 0 | 0 | 0 |
+| 500 | 500 | 2,011 / 6,193 / 8,404 / 12,763 | 1,838 / 6,008 / 9,297 / 13,221 | 0 | 0 | 0 |
+| 1,000 | 1,000 | 2,027 / 6,705 / 35,225 / 59,211 | 1,823 / 6,926 / 44,105 / 59,211 | 0 | 0 | 0 |
+| 2,000 | 2,000 | 1,972 / 6,295 / 8,945 / 15,368 | 2,008 / 6,598 / 9,748 / 17,465 | 0 | 0 | 0 |
+| 4,000 | 4,000 | 2,032 / 6,086 / 7,839 / 10,493 | 2,320 / 6,676 / 8,511 / 10,248 | 0 | 0 | 0 |
+| 8,000 | 8,000 | 2,314 / 9,281 / 38,469 / 46,104 | 2,697 / 10,338 / 39,092 / 47,546 | 0 | 0 | 0 |
+| 16,000 | 16,000 | 484,966 / 1,034,420 / 1,063,780 / 1,068,498 | 484,966 / 1,034,944 / 1,064,304 / 1,068,498 | 0 | 0 | 0 |

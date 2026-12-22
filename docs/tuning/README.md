@@ -12,7 +12,7 @@ as processes sharing its single SSD. They show what each change does, not what t
 |---|---|---|---|
 | 0 | [Pipelined AppendEntries](0-pipelined-append-entries.md) | yes | leader allocation 2.8 MB → 7.4 KB; leader processor time 640 → 185 µs; bytes sent 332 KB → 173 B |
 | 1 | [Encode each message once, at its exact size](1-encode-once.md) | yes | leader allocation 7.4 → 6.2 KB (−16%); nothing else measurable |
-| 2 | [ZGC against G1](2-zgc-against-g1.md) | no, G1 stays | pauses 11 ms → under 1 ms, but too rare to move p99.9; +13% processor time, 3× heap |
+| 2 | [ZGC against G1](2-zgc-against-g1.md) | no, G1 stays | pauses 11 ms → under 1 ms, too rare on the Mac to move p99.9; on the cloud machines write p99.9 34 → 11 ms at 2,000/s; +13% processor time, 3× heap |
 | 3 | [Bloom filter at 6, 10 and 14 bits per key](3-bloom-bits.md) | 10 stays | measured false-positive rate matches the formula; 6 → 10 bits is +15% missing-key reads, 10 → 14 nothing |
 | 4 | [Preallocated log segments](4-preallocated-log.md) (cloud machines, ADR 0060) | yes | disk writes per fsync 3.00 → 1.01; write p99 at 2,000/s 28 → 5–6 ms; leader fsync ceiling 1,340/s → none below the disk's 4,000 |
 

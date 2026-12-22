@@ -15,9 +15,16 @@ import java.util.OptionalLong;
  * @param preallocateBytes how far ahead of its records the current segment is filled with zeros, so that
  *     records are written over bytes the file already has and a flush need not make a new file length durable
  *     (ADR 0060). 0 turns this off: every flush then grows the file.
+ * @param groupCommit true (the design): a flush takes every record waiting. False: one record per flush, so
+ *     the benchmarks can show what batching is worth (design 15.4; ADR 0061). Never off in production.
  */
 public record LogOptions(
-        String directory, String fileSuffix, long segmentBytes, int maxPayloadBytes, int preallocateBytes) {
+        String directory,
+        String fileSuffix,
+        long segmentBytes,
+        int maxPayloadBytes,
+        int preallocateBytes,
+        boolean groupCommit) {
 
     /** Production defaults (design 11.6): 64 MiB segments, records up to 4 MiB, no preallocation. */
     public static LogOptions defaults(String directory, String fileSuffix) {
@@ -26,12 +33,17 @@ public record LogOptions(
 
     /** Options without preallocation. */
     public LogOptions(String directory, String fileSuffix, long segmentBytes, int maxPayloadBytes) {
-        this(directory, fileSuffix, segmentBytes, maxPayloadBytes, 0);
+        this(directory, fileSuffix, segmentBytes, maxPayloadBytes, 0, true);
     }
 
     /** The same options with another preallocation distance (ADR 0060). */
     public LogOptions withPreallocateBytes(int bytes) {
-        return new LogOptions(directory, fileSuffix, segmentBytes, maxPayloadBytes, bytes);
+        return new LogOptions(directory, fileSuffix, segmentBytes, maxPayloadBytes, bytes, groupCommit);
+    }
+
+    /** The same options with group commit on or off (ADR 0061). */
+    public LogOptions withGroupCommit(boolean on) {
+        return new LogOptions(directory, fileSuffix, segmentBytes, maxPayloadBytes, preallocateBytes, on);
     }
 
     public LogOptions {
