@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" font-family="sans-serif" font-size="12">
+<rect width="640" height="400" fill="white"/>
+<text x="70" y="22" font-size="14" font-weight="bold">ycsb-a: latency of writes against offered load</text>
+<line x1="70" x2="490" y1="350.0" y2="350.0" stroke="#ddd"/>
+<text x="64" y="354.0" text-anchor="end" fill="#555">1 ms</text>
+<line x1="70" x2="490" y1="288.0" y2="288.0" stroke="#ddd"/>
+<text x="64" y="292.0" text-anchor="end" fill="#555">10 ms</text>
+<line x1="70" x2="490" y1="226.0" y2="226.0" stroke="#ddd"/>
+<text x="64" y="230.0" text-anchor="end" fill="#555">100 ms</text>
+<line x1="70" x2="490" y1="164.0" y2="164.0" stroke="#ddd"/>
+<text x="64" y="168.0" text-anchor="end" fill="#555">1,000 ms</text>
+<line x1="70" x2="490" y1="102.0" y2="102.0" stroke="#ddd"/>
+<text x="64" y="106.0" text-anchor="end" fill="#555">10,000 ms</text>
+<line x1="70" x2="490" y1="40.0" y2="40.0" stroke="#ddd"/>
+<text x="64" y="44.0" text-anchor="end" fill="#555">100,000 ms</text>
+<line x1="70.0" x2="70.0" y1="40" y2="350" stroke="#eee"/>
+<text x="70.0" y="366" text-anchor="middle" fill="#555">500</text>
+<line x1="154.0" x2="154.0" y1="40" y2="350" stroke="#eee"/>
+<text x="154.0" y="366" text-anchor="middle" fill="#555">1,000</text>
+<line x1="238.0" x2="238.0" y1="40" y2="350" stroke="#eee"/>
+<text x="238.0" y="366" text-anchor="middle" fill="#555">2,000</text>
+<line x1="322.0" x2="322.0" y1="40" y2="350" stroke="#eee"/>
+<text x="322.0" y="366" text-anchor="middle" fill="#555">4,000</text>
+<line x1="406.0" x2="406.0" y1="40" y2="350" stroke="#eee"/>
+<text x="406.0" y="366" text-anchor="middle" fill="#555">8,000</text>
+<line x1="490.0" x2="490.0" y1="40" y2="350" stroke="#eee"/>
+<text x="490.0" y="366" text-anchor="middle" fill="#555">16,000</text>
+<text x="280.0" y="390" text-anchor="middle">offered operations per second</text>
+<path d="M70.0,333.2 L154.0,333.7 L238.0,334.2 L322.0,328.1 L406.0,299.3 L490.0,135.7" fill="none" stroke="#1f6feb" stroke-width="2" stroke-dasharray=""/>
+<circle cx="70.0" cy="333.2" r="3" fill="#1f6feb"/>
+<circle cx="154.0" cy="333.7" r="3" fill="#1f6feb"/>
+<circle cx="238.0" cy="334.2" r="3" fill="#1f6feb"/>
+<circle cx="322.0" cy="328.1" r="3" fill="#1f6feb"/>
+<circle cx="406.0" cy="299.3" r="3" fill="#1f6feb"/>
+<circle cx="490.0" cy="135.7" r="3" fill="#1f6feb"/>
+<line x1="502" x2="530" y1="50" y2="50" stroke="#1f6feb" stroke-width="2" stroke-dasharray=""/>
+<text x="536" y="54">TarsDB p50</text>
+<path d="M70.0,304.5 L154.0,302.9 L238.0,303.9 L322.0,260.2 L406.0,256.6 L490.0,121.1" fill="none" stroke="#1f6feb" stroke-width="2" stroke-dasharray="6,4"/>
+<circle cx="70.0" cy="304.5" r="3" fill="#1f6feb"/>
+<circle cx="154.0" cy="302.9" r="3" fill="#1f6feb"/>
+<circle cx="238.0" cy="303.9" r="3" fill="#1f6feb"/>
+<circle cx="322.0" cy="260.2" r="3" fill="#1f6feb"/>
+<circle cx="406.0" cy="256.6" r="3" fill="#1f6feb"/>
+<circle cx="490.0" cy="121.1" r="3" fill="#1f6feb"/>
+<line x1="502" x2="530" y1="70" y2="70" stroke="#1f6feb" stroke-width="2" stroke-dasharray="6,4"/>
+<text x="536" y="74">TarsDB p99</text>
+<path d="M70.0,337.7 L154.0,336.3 L238.0,331.8 L322.0,318.1 L406.0,300.9 L490.0,146.7" fill="none" stroke="#d1242f" stroke-width="2" stroke-dasharray=""/>
+<circle cx="70.0" cy="337.7" r="3" fill="#d1242f"/>
+<circle cx="154.0" cy="336.3" r="3" fill="#d1242f"/>
+<circle cx="238.0" cy="331.8" r="3" fill="#d1242f"/>
+<circle cx="322.0" cy="318.1" r="3" fill="#d1242f"/>
+<circle cx="406.0" cy="300.9" r="3" fill="#d1242f"/>
+<circle cx="490.0" cy="146.7" r="3" fill="#d1242f"/>
+<line x1="502" x2="530" y1="90" y2="90" stroke="#d1242f" stroke-width="2" stroke-dasharray=""/>
+<text x="536" y="94">etcd p50</text>
+<path d="M70.0,304.1 L154.0,303.9 L238.0,297.9 L322.0,287.3 L406.0,250.8 L490.0,99.4" fill="none" stroke="#d1242f" stroke-width="2" stroke-dasharray="6,4"/>
+<circle cx="70.0" cy="304.1" r="3" fill="#d1242f"/>
+<circle cx="154.0" cy="303.9" r="3" fill="#d1242f"/>
+<circle cx="238.0" cy="297.9" r="3" fill="#d1242f"/>
+<circle cx="322.0" cy="287.3" r="3" fill="#d1242f"/>
+<circle cx="406.0" cy="250.8" r="3" fill="#d1242f"/>
+<circle cx="490.0" cy="99.4" r="3" fill="#d1242f"/>
+<line x1="502" x2="530" y1="110" y2="110" stroke="#d1242f" stroke-width="2" stroke-dasharray="6,4"/>
+<text x="536" y="114">etcd p99</text>
+</svg>

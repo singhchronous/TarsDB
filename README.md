@@ -228,5 +228,6 @@ checks that each rule catches a deliberate violation, so a rule that silently st
   to the design section it fills in or changes.
 - [`docs/bugs/`](docs/bugs/): a write-up of every real bug the simulator found: symptom, seed, timeline, root
   cause, fix, lesson.
+- [`docs/results/`](docs/results/): the benchmark results on three cloud machines, against etcd and RocksDB.
 - [`docs/tuning/`](docs/tuning/): the tuning experiments, each measured before and after, with flame graphs.
 - Comments such as `// design 7.8` cite sections of the design document, which is kept outside this repository.
