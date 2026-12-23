@@ -11,7 +11,6 @@ import io.tarsdb.common.Bytes;
 import io.tarsdb.common.protocol.ReadMode;
 import io.tarsdb.common.protocol.Result;
 import java.io.IOException;
-import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.URI;
@@ -22,7 +21,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Optional;
 import java.util.Properties;
+import java.util.Random;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -44,10 +45,31 @@ class LocalClusterTest {
     private final Server[] servers = new Server[4];
     private final HttpClient http = HttpClient.newHttpClient();
 
-    private static int freePort() throws IOException {
-        try (ServerSocket socket = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
-            return socket.getLocalPort();
+    /** Ports already handed out in this JVM, so two picks never return the same one. */
+    private static final TreeSet<Integer> PICKED = new TreeSet<>();
+
+    /**
+     * A port nothing listens on, picked below 32768. A port the kernel hands out for port 0 comes from its
+     * ephemeral range, which is also where outgoing connections take their local ports: once one node dials
+     * its peers, a connection can take a port picked for another node before that node binds it (seen on
+     * CI as "Address already in use"). Below the common ephemeral ranges (Linux 32768-60999, macOS
+     * 49152-65535) only another listener can collide, and the bind below checks for one.
+     */
+    private static synchronized int freePort() throws IOException {
+        Random random = new Random();
+        for (int attempt = 0; attempt < 1000; attempt++) {
+            int port = 20_000 + random.nextInt(12_000);
+            if (PICKED.contains(port)) {
+                continue;
+            }
+            try (ServerSocket socket = new ServerSocket(port)) {
+                PICKED.add(port);
+                return socket.getLocalPort();
+            } catch (IOException taken) {
+                // something listens there: try another
+            }
         }
+        throw new IOException("no free port below 32768");
     }
 
     private ServerConfig config(int id) throws Exception {
