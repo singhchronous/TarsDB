@@ -39,7 +39,10 @@ say "2. The same $seeds seeds with planted bug $bug: reads answered by a leader 
 echo "Expect: some seeds failed, each caught by the linearizability checker."
 out="$(sim run --seeds "1..$seeds" --bug "$bug" || true)"
 echo "$out" | grep -v '^FAILED' || true
-first="$(echo "$out" | sed -n 's/^FAILED seed \([0-9]*\) .*/\1/p' | head -1)"
+# No pipe into a reader that stops early (sed q, head): under pipefail the writer's broken pipe would fail
+# the script whenever the text outgrows the pipe's buffer, as seed 22's replay report does on CI.
+failed="$(sed -n 's/^FAILED seed \([0-9]*\) .*/\1/p' <<<"$out")"
+first="${failed%%$'\n'*}"
 if [[ -z "$first" ]]; then
   echo "demo.sh: $bug was not caught in $seeds seeds; try more: ./demo.sh 1000" >&2
   exit 1
@@ -47,7 +50,7 @@ fi
 
 say "3. Seed $first, replayed exactly from its number: the operations no order can explain"
 report="$(sim replay --seed "$first" --bug "$bug" || true)" # a failing seed's replay exits non-zero
-echo "$report" | sed -n '/^plan:/q;p'
+printf '%s\n' "${report%%$'\n'plan:*}" # the report up to its fault plan
 echo
 echo "A read returned what the key held before a write that had already finished: an old leader, cut off"
 echo "from the others, answered from its own state. The full report, with the fault plan and every event:"
